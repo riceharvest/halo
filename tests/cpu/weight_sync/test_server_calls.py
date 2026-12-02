@@ -42,5 +42,39 @@ def test_a_wait_returns_within_a_few_milliseconds_of_the_last_call_finishing():
     assert time.monotonic() - started < 0.08
 
 
+class _FinishedBeforeRegistration:
+    """A call that recorded its result before ``wait_for_calls`` could register a condition, so it notifies nobody:
+    ``_run`` claims ``_done`` and clears its waiters in the same critical section. Its thread outlives the result."""
+
+    name = "declare"
+    error = None
+
+    def is_alive(self) -> bool:
+        return True
+
+    def _register_waiter(self, cond) -> bool:
+        return True
+
+
+def test_a_call_finished_before_its_registration_costs_no_poll_period():
+    """The registration's return says the completion already happened, so the wait must not enter on the strength of
+    a thread still winding down; it would spend a whole poll period on a call that is done."""
+    started = time.monotonic()
+
+    wait_for_calls([_FinishedBeforeRegistration()], timeout=0.2)
+
+    assert time.monotonic() - started < 0.05
+
+
+def test_an_error_recorded_before_registration_is_still_raised():
+    """That call's error is final, so dropping it from the calls still being waited on cannot drop what it raised."""
+
+    class FinishedWithError(_FinishedBeforeRegistration):
+        error = RuntimeError("engine rejected the chunk")
+
+    with pytest.raises(RuntimeError, match="engine rejected the chunk"):
+        wait_for_calls([FinishedWithError()], timeout=0.2)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

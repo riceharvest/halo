@@ -183,9 +183,9 @@ notes: >-
   (category weight-sync, config scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml, 3 GPUs: the
   vLLM server on GPU 0 and the trainer on 1 and 2), and it is checked by that row's own checks (workload, reward,
   logprob_gap, generation_length) rather than by the SFT row's batch digests. Both bodies of work sit in the same two
-  commits on this branch. The CPU tests that cover them are tests/cpu/weight_sync/test_packed_pipeline.py and
-  tests/cpu/parallelism/test_gptoss_etp_grouped_mm.py; bit-identical serving after an unchanged push is
-  tests/gpu/trainers/grpo/test_weight_push_exact.py.
+  commits on this branch. The CPU tests that cover them are tests/cpu/weight_sync/test_packed_pipeline.py,
+  tests/cpu/weight_sync/test_server_calls.py and tests/cpu/parallelism/test_gptoss_etp_grouped_mm.py; bit-identical
+  serving after an unchanged push is tests/gpu/trainers/grpo/test_weight_push_exact.py.
 limitations: >-
   The judged row runs the row's own config, which pins gradient_checkpointing: false, so the adaptive plan is refused
   there and does not move that row; it pays off in recipes that enable checkpointing on packed rows. Double buffering

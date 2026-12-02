@@ -109,25 +109,29 @@ class AsyncCall:
 
 def wait_for_calls(calls: list[AsyncCall], timeout: float) -> None:
     """Block until every call returned, raising as soon as one fails. Event-driven via a shared condition variable so
-    a group's chunk wakes immediately without polling delay."""
+    a group's chunk wakes immediately without polling delay. ``pending`` holds the calls that have not finished yet: a
+    call that returned before it could be registered notifies nobody, so its thread, which outlives its result by a few
+    microseconds, must not hold the wait open for a whole poll period. An already-finished call's error is still
+    raised, as ``calls`` stays the set scanned for one."""
     deadline = time.monotonic() + timeout
     cond = threading.Condition()
+    pending = list(calls)
     for call in calls:
         register = getattr(call, "_register_waiter", None)
-        if register is not None:
-            register(cond)
+        if register is not None and register(cond):
+            pending = [other for other in pending if other is not call]
     while True:
         for call in calls:
             if call.error is not None:
                 raise call.error
-        if not any(call.is_alive() for call in calls):
+        if not any(call.is_alive() for call in pending):
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            blocked = ", ".join(call.name for call in calls if call.is_alive())
+            blocked = ", ".join(call.name for call in pending if call.is_alive())
             raise TimeoutError(f"Weight-transfer setup still blocked after {timeout:.0f}s: {blocked}")
         with cond:
             # Re-check under lock to avoid missing a notification between the loop above and entering wait().
-            if any(call.error is not None for call in calls) or not any(call.is_alive() for call in calls):
+            if any(call.error is not None for call in calls) or not any(call.is_alive() for call in pending):
                 continue
             cond.wait(timeout=min(remaining, _POLL_PERIOD_S))
