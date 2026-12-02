@@ -144,6 +144,9 @@ class _FakeEPLayer(ReadyGatherMixin):
     """A gather that assembles only when it retains. Every rank runs the collectives; only the forwarding rank builds
     the per-expert copies, which doubles a layer's peak there."""
 
+    # As every EP layer has: the push reads it to ask for the wire-order assembly, which this stub does not do.
+    FAMILY = MoEFamilySpec(model_types=())
+
     def __init__(self, oom_when_retaining: bool = False):
         self._oom = oom_when_retaining
         self.retains: list[bool] = []
@@ -258,7 +261,9 @@ def _gather_worker(rank: int, out: str, ep_size: int, etp_size: int, fail_at: in
     gather_module.all_gather_cat = failing_gather
     gather_module.gather_cat_to_rank = failing_gather_to_rank
     # The sync's destination device; this host has none.
-    gather_module.to_hub_expert_tensors = lambda spec, tensors, *, device: real_hub(spec, tensors, device="cpu")
+    gather_module.to_hub_expert_tensors = lambda spec, tensors, *, device, assemble=False: real_hub(
+        spec, tensors, device="cpu", assemble=assemble
+    )
     world = ep_size * etp_size
     etp_ranks = [[r for r in range(world) if r // etp_size == i] for i in range(ep_size)]
     ep_ranks = [[r for r in range(world) if r % etp_size == i] for i in range(etp_size)]

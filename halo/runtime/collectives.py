@@ -103,14 +103,21 @@ def _gather_windows(
     window_of: Callable[[int, int], torch.Tensor],
 ) -> Iterator[tuple[int, torch.Tensor]]:
     """COLLECTIVE per step: SUM-reduce the ``total`` bytes to ``dst`` in windows, this rank contributing ``source``
-    (uint8) at ``[begin, end)`` and zeros elsewhere. ``window_of(start, stop)`` supplies the buffer of a window, which
-    is zeroed first and yielded with its start after each reduce."""
+    (uint8) at ``[begin, end)`` and zeros elsewhere. ``window_of(start, stop)`` supplies the buffer of a window, whose
+    span this rank does not fill is zeroed and whose span it fills is copied, and is yielded with its start after
+    each reduce."""
     for start in range(0, total, _GATHER_WINDOW_BYTES):
         stop = min(start + _GATHER_WINDOW_BYTES, total)
-        window = window_of(start, stop).zero_()
+        window = window_of(start, stop)
         low, high = max(begin, start), min(end, stop)
+        # Zeroed around this rank's span, never over it: the reduce sums the window, so only the bytes another rank
+        # owns have to be zero here.
         if low < high:
+            window[: low - start].zero_()
+            window[high - start :].zero_()
             window[low - start : high - start].copy_(source[low - begin : high - begin])
+        else:
+            window.zero_()
         dist.reduce(window, dst=dst, group=group)
         yield start, window
 

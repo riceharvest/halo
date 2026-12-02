@@ -100,20 +100,26 @@ staged on the device (8× B300 nodes over EFA; the vLLM rate measured on vLLM 0.
 measured on SGLang 0.5.17).
 
 The sync's expert gather delivers each layer to the forwarding rank alone, over the EP group's ring
-(`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank), so no other rank
+(`gather_cat_to_rank`: SUM-reduced byte windows, bit exact, one window on every other rank, this rank's span copied
+over the window and only the bytes another rank owns zeroed), so no other rank
 assembles a layer. A ring reduce moves about as many bytes per link as an all-gather; the gain is the absent assembly
 on peers, the skipped repeat in other EP groups and the overlap with the send. Under deferred DP the EP groups that do
 not hold the forwarding rank join no expert collective, and expert-TP shards still gather across their group. Layer
 k+1's gather is issued on a side stream before layer k is forwarded (`HALO_WEIGHT_SYNC_GATHER_AHEAD`, 1 by default, 0
 for strictly in turn), in the same collective order on every rank. Each layer ahead keeps one more assembled layer on
-the forwarding GPU. Gathered checkpoint saves keep the all-rank gather.
+the forwarding GPU. Gathered checkpoint saves keep the all-rank gather. A family whose hub layout is element-wise
+(GPT-OSS's interleaved `gate_up_proj`) is handed over as one buffer in wire order — the interleave written straight into
+the bytes the broadcast reads — so the pack sends that buffer where it lies instead of interleaving the pair into a
+second allocation and concatenating it into a staging arena
+(`to_hub_expert_tensors(assemble=True)`, `halo/models/moe/expert_layout.py`).
 
 The forwarding rank's peak during a sync is the assembled EP layer being sent (about 13 GB for one 397B
 layer, and the same again for the layer issued ahead), plus the snapshot of the chunk being sent and the engine path's
 staged copy of it. Each of the last two is the size of that chunk: SGLang's arena, grown to the largest chunk, or
 vLLM's packed buffers. At 397B with the default one layer ahead that is 12.9 + 12.9 + 8.6 + 8.6 GB, calculated from
 the fused bank's 8.6 GB, and 12.9 GB less at `HALO_WEIGHT_SYNC_GATHER_AHEAD=0`.
-vLLM stages a whole chunk before broadcasting it, so a single server also holds one chunk's packed copy; lower
+vLLM stages a whole chunk before broadcasting it, so a single server also holds one chunk's packed copy — none at all
+from a chunk the expert gather assembled in wire order, which is broadcast where it lies; lower
 `HALO_WEIGHT_SYNC_CHUNK_MB` to bound it. The staging is made once per chunk and every server's client broadcasts
 from that one read-only buffer, in `per_server` and `single_group` alike, so the figure does not grow with the number
 of servers (`halo/weight_sync/staging.py`). A family whose hub split is a reverse converter (Step-3.7) also holds the
@@ -169,12 +175,31 @@ generate ends, as its first forward can outlast the 60 s generation probe on a c
 vLLM unloads the model when an update session opens, and a failed chunk ends the session with it, so the client reads
 `instance_id` off `/server_info` before each open. A restart between syncs then reconnects and re-sends instead of
 opening a session on an engine with no group; a session no close can end leaves the server paused, to be restarted.
+SGLang reports no launch id, so the empty declare inside its open session is what tells a live group from a restarted
+engine (`PROBES_GROUP_MEMBERSHIP`), and its identity read costs no round trip. Each engine therefore sends **one**
+restart probe per push, not two, and it must land before the pause: a restarted engine has to be refused before it is
+touched, which is pinned by `tests/cpu/weight_sync/test_restarted_engine.py`. The prologue is
+`/server_info` → `/pause` → `/start_weight_update` and the epilogue `/finish_weight_update` → `/resume`, five
+round trips of 0.5–1.5 ms each around the bytes, and none of them is redundant: overlapping the probe with the pause
+would pause the very engine it has to refuse, and the rest are ordered by what each guarantees.
 
 Both clients send from their own CUDA streams and allocate their buffers on the caller's stream,
 recorded for the send stream, so a reconnect strands no allocator pool. `HALO_WEIGHT_SYNC_MEM_LOG=1`
 brackets each sync with a per-rank `[mem rankNN] weight-sync pre/post` line; `reserved` far above
 `peak_alloc` on the forwarding rank means stranded pools
 ([Debugging](../reference/debugging.md#3-gpu-memory-profiling)).
+
+**Streams only overlap above one hardware work queue.** The pack stream, the alternating broadcast streams and the
+gather-ahead side stream are queued work on the sync GPU, and `CUDA_DEVICE_MAX_CONNECTIONS=1` — the images' `ENV` —
+puts every stream of the process on one hardware queue, so they run one after another and the inbound EP gather cannot
+hide under the outbound broadcast. Nothing in the push is wrong at `1` and no wire byte changes; it is serialized. To
+overlap, set the variable to `4`–`8` in the process environment **before CUDA initializes** — the driver latches it at
+`cuInit`, which `import deep_ep` triggers, so a Python write is too late: use an image `ENV` or the launcher's
+environment, never `os.environ` in a script. Expert parallelism is validated at `1`, and both images bake `1` for that
+reason, so measure the EP step at the value chosen ([DeepEP](deepep.md#environment-variables)). The client reports the
+queue count it formed under, once per communicator, so a push's log says which of the two regimes ran. Two independent
+2 GiB `copy_`s on two streams — the sum at `1` queue, the max at `8` — tell whether the setting took effect before a
+push is measured.
 
 ### One group over every server
 

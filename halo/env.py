@@ -118,6 +118,18 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
+def cuda_device_max_connections() -> int | None:
+    """The hardware work queues a process may submit to (``CUDA_DEVICE_MAX_CONNECTIONS``), ``None`` where unset. The
+    driver latches it when CUDA initializes, so it is read here to report what the process got, never to set it."""
+    raw = os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS")
+    if not _is_set(raw):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)

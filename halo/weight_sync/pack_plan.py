@@ -34,6 +34,23 @@ def signature_of(tensors: Sequence[torch.Tensor]) -> PackSignature:
     return tuple((tensor.dtype, tensor.shape, tensor.nbytes) for tensor in tensors)
 
 
+def wire_window(members: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    """``members`` as the one ``uint8`` buffer a wire buffer of them is, when the producer already wrote them that way:
+    each contiguous, each starting exactly where the one before it ends, all inside one storage. ``None`` otherwise,
+    which is a chunk whose buffer has to be concatenated into the pack arena."""
+    if not members or any(member.nbytes == 0 or not member.is_contiguous() for member in members):
+        return None
+    storage = members[0].untyped_storage()
+    start = members[0].data_ptr()
+    end = start
+    for member in members:
+        if member.data_ptr() != end or member.untyped_storage().data_ptr() != storage.data_ptr():
+            return None
+        end += member.nbytes
+    first = torch.empty(0, dtype=torch.uint8, device=members[0].device)
+    return first.set_(storage, start - storage.data_ptr(), (end - start,), (1,))
+
+
 class PackPlan:
     """One chunk's buffers in wire order and the arena bytes its multi-member buffers occupy. It holds no tensor, so
     it stays valid across the arenas it was packed into."""
@@ -45,10 +62,18 @@ class PackPlan:
         self.groups = groups
         self.arena_bytes = sum(group.nbytes for group in groups if group.members > 1)
 
+    def needs_arena(self, tensors: Sequence[torch.Tensor]) -> bool:
+        """Whether a buffer of this plan holds several members that are not already in wire order, so the pack has to
+        concatenate them into an arena; ``False`` for a chunk whose buffers its producer already wrote."""
+        return any(
+            group.members > 1 and wire_window(tensors[group.first : group.end]) is None for group in self.groups
+        )
+
     def copy_into(self, tensors: Sequence[torch.Tensor], arena: torch.Tensor | None) -> list[torch.Tensor]:
-        """``tensors`` packed into ``arena`` as this plan lays them out, in wire order: a multi-member buffer
-        concatenated into its arena range, a single member's buffer being its own bytes. Raises when ``tensors`` are
-        not the members this plan was built from, as the packed bytes would then be the wrong ones."""
+        """``tensors`` packed as this plan lays them out, in wire order: a multi-member buffer taken where it lies when
+        its producer wrote it in wire order, else concatenated into ``arena``; a single member's buffer being its own
+        bytes. Raises when ``tensors`` are not the members this plan was built from, as the packed bytes would then be
+        the wrong ones."""
         if signature_of(tensors) != self.signature:
             raise ValueError(
                 f"This pack plan packs {len(self.signature)} members of "
@@ -60,6 +85,9 @@ class PackPlan:
             members = tensors[group.first : group.end]
             if group.members == 1:
                 buffers.append(members[0].reshape(-1).view(torch.uint8))
+                continue
+            if (assembled := wire_window(members)) is not None:
+                buffers.append(assembled)
                 continue
             assert arena is not None
             dest = arena[group.offset : group.offset + group.nbytes]

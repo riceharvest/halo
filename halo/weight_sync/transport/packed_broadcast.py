@@ -63,12 +63,12 @@ def pack_tensors_into_arena(
     plans: PackPlanBook | None = None,
 ) -> list[torch.Tensor]:
     """Pack ``tensors`` identically to :func:`pack_tensors`, writing multi-tensor groups into a reusable ``uint8``
-    arena supplied by ``arena_allocator(needed_bytes)`` to avoid per-chunk allocations. Single-tensor groups are
-    returned zero-copy without touching the arena. ``plans`` caches the layout of a chunk already packed before, so a
-    repeated chunk costs a dict lookup."""
+    arena supplied by ``arena_allocator(needed_bytes)`` to avoid per-chunk allocations. Single-tensor groups and
+    groups their producer already wrote in wire order are returned where they lie, and such a chunk asks for no arena
+    at all. ``plans`` caches the layout of a chunk already packed before, so a repeated chunk costs a dict lookup."""
     signature = signature_of(tensors)
     plan = build_pack_plan(signature, buffer_size_bytes) if plans is None else plans.plan(signature, buffer_size_bytes)
-    arena = arena_allocator(plan.arena_bytes) if plan.arena_bytes > 0 else None
+    arena = arena_allocator(plan.arena_bytes) if plan.needs_arena(tensors) else None
     return plan.copy_into(tensors, arena)
 
 

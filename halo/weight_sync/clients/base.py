@@ -18,7 +18,7 @@ import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from halo.env import env_positive_float
+from halo.env import cuda_device_max_connections, env_positive_float
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, resolve_sync_device, snapshot_to_sync_device
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait, wait_announced, wait_for_calls
 from halo.weight_sync.staging import ChunkStager, StagedChunk
@@ -626,7 +626,24 @@ class WeightSyncClientBase(UpdateStream, ABC):
                 # A wrong-but-routable master surfaces as a bare store or handshake timeout, so name the knob.
                 raise RuntimeError(self.formation_failure(master_address, master_port, self.base_url, e)) from e
         atexit.register(self.close_communicator, at_exit=True)
+        self.announce_stream_queues()
         logger.info(self._READY_LOG)
+
+    def announce_stream_queues(self) -> None:
+        """Report the hardware work queue count this process submits to: the pack, broadcast and gather streams of the
+        packed pipeline overlap only above one, and the driver latched the setting before any of them existed."""
+        queues = cuda_device_max_connections()
+        if queues is not None and queues > 1:
+            return
+        reported = "unset (the driver default of 8)" if queues is None else queues
+        logger.info(
+            f"CUDA_DEVICE_MAX_CONNECTIONS={reported}: this process's weight-sync "
+            f"streams overlap only above one hardware work queue, and the images set it to 1. The wire-format push is "
+            f"unchanged and correct either way; with 1 the pack, broadcast and gather streams run one after another, "
+            f"so the inbound EP gather cannot hide under the outbound broadcast. Set it to 4-8 in the process "
+            f"environment before CUDA initializes to overlap them, and re-measure the expert-parallel step at that "
+            f"value, which the EP suites are not validated at."
+        )
 
     def formation_failure(self, master_address: str, port: int, urls: str, error: Exception) -> str:
         """What a formation that failed with no server's own error names: the advertised address and its knob."""

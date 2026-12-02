@@ -519,6 +519,8 @@ def _send_ep_expert_weights(
             retain=retain,
             dst=forwarding_rank,
             stream=stream,
+            # Assembled into one buffer in wire order where the layout can, so the pack sends it where it lies.
+            assemble=layers[index][1].FAMILY.expert_layout.assembles_in_wire_order,
         )
         # Guarded only where it retains: elsewhere a raise is a group-wide failure, not this rank's own.
         issued.append(guard.run(gather) if retain else gather())

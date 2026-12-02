@@ -32,11 +32,13 @@ class ExpertGather:
         *,
         device: torch.device | str,
         ready: torch.cuda.Event | None,
+        assemble: bool = False,
     ):
         self._layout = layout
         self._gathered = gathered
         self._device = device
         self._ready = ready
+        self._assemble = assemble
 
     def finish(self) -> dict:
         """The hub-layout tensors on ``device``; ``{}`` where nothing was retained."""
@@ -46,7 +48,9 @@ class ExpertGather:
             stream.wait_event(self._ready)
             for tensor in gathered.values():
                 tensor.record_stream(stream)
-        return to_hub_expert_tensors(self._layout, gathered, device=self._device) if gathered else {}
+        if not gathered:
+            return {}
+        return to_hub_expert_tensors(self._layout, gathered, device=self._device, assemble=self._assemble)
 
 
 class EPGatherMixin:
@@ -130,11 +134,13 @@ class EPGatherMixin:
         retain: bool = True,
         dst: int | None = None,
         stream: torch.cuda.Stream | None = None,
+        assemble: bool = False,
     ) -> ExpertGather:
         """COLLECTIVE (see :meth:`gather_expert_tensors`). Issues this layer's gather and returns before it completes
         when ``stream`` is given, so the caller can forward the previous layer meanwhile; the collective order on
         every rank is the order of the calls. ``merge_lora`` folds each grouped-LoRA delta into its weight, so the RL
-        weight sync ships the trained experts rather than the frozen base."""
+        weight sync ships the trained experts rather than the frozen base. ``assemble`` hands the hub members over as
+        one buffer in wire order where the layout can (see :func:`to_hub_expert_tensors`)."""
         # Gated on built adapters, not the flag: the weight sync asks for the fold unconditionally.
         if merge_lora and self.has_expert_lora and self.expert_tp_size > 1:
             raise NotImplementedError(
@@ -145,7 +151,7 @@ class EPGatherMixin:
             )
         layout = self.FAMILY.expert_layout
         if dst is not None and not group_holds_rank(self.ep_config.process_group, dst):
-            return ExpertGather(layout, {}, device=device, ready=None)
+            return ExpertGather(layout, {}, device=device, ready=None, assemble=assemble)
         caller = torch.cuda.current_stream() if stream is not None else None
         with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
             if stream is not None:
@@ -164,7 +170,7 @@ class EPGatherMixin:
             if stream is not None:
                 ready = torch.cuda.Event()
                 ready.record(stream)
-        return ExpertGather(layout, gathered, device=device, ready=ready)
+        return ExpertGather(layout, gathered, device=device, ready=ready, assemble=assemble)
 
     def gather_expert_state_dict(
         self,

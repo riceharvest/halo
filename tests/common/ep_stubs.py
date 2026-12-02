@@ -66,7 +66,9 @@ class ReadyGather:
 class ReadyGatherMixin:
     """The weight sync's issue-then-finish seam for a stub that defines only ``gather_expert_state_dict``."""
 
-    def start_gather_expert_state_dict(self, *, device="cpu", merge_lora=False, retain=True, dst=None, stream=None):
+    def start_gather_expert_state_dict(
+        self, *, device="cpu", merge_lora=False, retain=True, dst=None, stream=None, assemble=False
+    ):
         return ReadyGather(self.gather_expert_state_dict(device=device, merge_lora=merge_lora, retain=retain))
 
 
