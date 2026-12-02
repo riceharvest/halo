@@ -46,5 +46,47 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+def _saved_through_forward(mat_a, mat_b, offs):
+    """The tensors the wrapper hands autograd, observed at the pack hook."""
+
+    def pack(tensor):
+        saved.append(tensor)
+        return tensor
+
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        out = grouped_mm(mat_a, mat_b, offs=offs)
+    return out, saved
+
+
+def test_a_frozen_weight_retains_no_activation_for_backward():
+    """`grad_a` is the dgrad against `mat_b`, so a weight that needs no gradient leaves the tokens unsaved — the
+    largest buffer of an expert projection under LoRA, whose expert weights are frozen."""
+    mat_a, mat_b, offs = _inputs()
+    mat_b = mat_b.detach()
+    out, saved = _saved_through_forward(mat_a, mat_b, offs)
+    assert not any(tensor is mat_a for tensor in saved), "a frozen weight retained the activation"
+    out.float().sum().backward()
+    assert mat_a.grad is not None
+
+
+def test_a_frozen_activation_retains_no_weight_for_backward():
+    """`grad_b` is the wgrad against `mat_a`, so an input that needs no gradient leaves the expert weight unsaved."""
+    mat_a, mat_b, offs = _inputs()
+    mat_a = mat_a.detach()
+    out, saved = _saved_through_forward(mat_a, mat_b, offs)
+    assert not any(tensor is mat_b for tensor in saved), "a frozen input retained the expert weight"
+    out.float().sum().backward()
+    assert mat_b.grad is not None
+
+
+def test_both_operands_are_retained_when_both_need_a_gradient():
+    mat_a, mat_b, offs = _inputs()
+    out, saved = _saved_through_forward(mat_a, mat_b, offs)
+    assert any(tensor is mat_a for tensor in saved)
+    assert any(tensor is mat_b for tensor in saved)
+    out.float().sum().backward()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
