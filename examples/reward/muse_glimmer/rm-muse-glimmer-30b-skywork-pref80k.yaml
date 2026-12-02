@@ -6,7 +6,7 @@
 # --- Model ---
 model_name_or_path: meta-models/Muse-Glimmer-30B
 model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
-use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+use_liger_kernel: false               # the spec fuses the loss and the dense MLP; a GPU row has checked neither
 
 # --- Dataset ---
 dataset: Skywork/Skywork-Reward-Preference-80K-v0.2

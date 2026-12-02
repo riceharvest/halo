@@ -57,7 +57,7 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
-    # No GPU row has compared the kernel with the eager norms yet, so the spec declares no role.
+    # No GPU row has compared the kernel with these eager norms, so the spec declares no norm role.
     "muse_glimmer": {"MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"},
     # It adds `1 + w` in the weight's dtype before the fp32 multiply, where Liger's Gemma mode adds it in fp32: a bf16
     # weight rounds differently.
@@ -342,6 +342,95 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
             f"{name} now matches the canonical GLU body; if that is real, declare it — but the check "
             f"above is no longer proving anything about the ones that do not"
         )
+
+
+def test_the_muse_dense_mlps_are_fused_under_the_flag_and_compute_the_eager_function():
+    """The flag's gate, the class swap and the combine the release's activation resolves to, then the swapped class
+    against the stock one. Subprocess: the swaps are process-global, and ``inspect.getsource`` would read the patched
+    forward in the sweeps above."""
+    script = """
+import importlib
+
+import torch
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+from halo.kernels.fused_glu import GluCombine
+from halo.model_loading.liger.dispatch import apply_liger_kernel
+from halo.model_loading.liger.fused_modules import _GLU_MUL_ATTR
+from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG, TINY_MUSE_SPARK_TEXT_CONFIG
+
+# (modeling module, class, its activation field, a text config that sizes it small)
+FAMILIES = {
+    "muse_glimmer": (
+        "transformers.models.muse_glimmer.modeling_muse_glimmer",
+        "MuseGlimmerTextMLP",
+        "hidden_activation",
+        TINY_MUSE_GLIMMER_TEXT_CONFIG,
+    ),
+    "muse_spark": (
+        "transformers.models.muse_spark.modeling_muse_spark",
+        "MuseSparkTextMLP",
+        "hidden_act",
+        TINY_MUSE_SPARK_TEXT_CONFIG,
+    ),
+}
+
+
+def fwd_bwd(module, x):
+    module.zero_grad(set_to_none=True)
+    x = x.clone().requires_grad_(True)
+    out = module(x)
+    out.float().pow(2).sum().backward()
+    return out.detach(), x.grad, [p.grad for p in module.parameters()]
+
+
+failures = []
+for model_type, (module_path, class_name, activation_field, tiny) in FAMILIES.items():
+    modeling = importlib.import_module(module_path)
+    stock = getattr(modeling, class_name)
+
+    # The role sits behind the flag: a run that clears it keeps the family's own class.
+    off = apply_liger_kernel(CONFIG_MAPPING[model_type](), {"swiglu": False})
+    if off.get("swiglu") is not False:
+        failures.append(f"{model_type}: swiglu: false did not reach the applied config: {off}")
+    if getattr(modeling, class_name) is not stock:
+        failures.append(f"{model_type}: the MLP was swapped with the flag cleared")
+
+    applied = apply_liger_kernel(CONFIG_MAPPING[model_type]())
+    if applied.get("swiglu") is not True:
+        failures.append(f"{model_type}: a default run does not fuse the dense MLP: {applied}")
+    patched = getattr(modeling, class_name)
+    if patched is stock:
+        failures.append(f"{model_type}: the GLU role is declared but the class was not swapped")
+        continue
+    if (patched.__name__, patched.__module__) != (stock.__name__, stock.__module__):
+        failures.append(f"{model_type}: the swap rebranded the class to {patched.__module__}.{patched.__name__}")
+
+    config = CONFIG_MAPPING[f"{model_type}_text"](**tiny)
+    activation = getattr(config, activation_field)
+    torch.manual_seed(0)
+    reference, fused = stock(config), patched(config)
+    fused.load_state_dict(reference.state_dict())
+    combine = getattr(fused, _GLU_MUL_ATTR, None)
+    if combine != GluCombine.silu():
+        failures.append(
+            f"{model_type}: the release's {activation!r} resolved to {combine}, not the fused SiLU combine — "
+            f"the MLP would fall back to the eager multiply with no warning"
+        )
+
+    x = torch.randn(2, 5, config.hidden_size)
+    eager, fast = fwd_bwd(reference, x), fwd_bwd(fused, x)
+    if not torch.equal(fast[0], eager[0]):
+        failures.append(f"{model_type}: the fused MLP computes a different function (gate and up swapped?)")
+    if not torch.equal(fast[1], eager[1]):
+        failures.append(f"{model_type}: the fused MLP's input gradient differs from the eager MLP's")
+    for (name, _), eager_grad, fused_grad in zip(reference.named_parameters(), eager[2], fast[2], strict=True):
+        if not torch.equal(fused_grad, eager_grad):
+            failures.append(f"{model_type}: gradient {name} differs from the eager MLP's")
+print("FAILURES:" + "|".join(failures))
+"""
+    failures = probe_findings(script, "FAILURES:")
+    assert not failures, "the Muse dense MLPs are not the toolkit's fused GLU:\n" + "\n".join(failures)
 
 
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:

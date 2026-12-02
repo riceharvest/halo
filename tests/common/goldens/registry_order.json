@@ -702,12 +702,16 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
-   "glu_mlp": [],
-   "causal_lm": [],
+   "glu_mlp": [
+    "MuseGlimmerTextMLP"
+   ],
+   "causal_lm": [
+    "MuseGlimmerForConditionalGeneration"
+   ],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -915,12 +919,16 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
-   "glu_mlp": [],
-   "causal_lm": [],
+   "glu_mlp": [
+    "MuseSparkTextMLP"
+   ],
+   "causal_lm": [
+    "MuseSparkForConditionalGeneration"
+   ],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []

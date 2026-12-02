@@ -271,13 +271,16 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("geglu", "rms_norm"),
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
-    # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,
-    # declares no kernel role: only the fused cross-entropy loss, which contracts the head through Liger's kernel
-    # with `final_logit_softcapping`. The composite's own head scales and softcaps; the fused loss folds the
-    # logit scale and passes the softcap into the kernel.
+    # LayerNorm, and no GPU row has compared its swap of those norms or that rotary with the eager forward, so this
+    # spec, which replaces it, leaves both eager. Besides the loss it takes the dense MLP: `MuseGlimmerTextMLP` is
+    # `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/`down_proj`, and the release's `silu` resolves to the
+    # toolkit's fused combine, where any other activation keeps the eager multiply. The fused loss contracts the head
+    # through Liger's kernel with `final_logit_softcapping`: the composite's own head scales and softcaps, and the
+    # fused loss folds the logit scale and passes the softcap into the kernel.
     LigerFamilySpec(
         model_types=("muse_glimmer", "muse_glimmer_text"),
         modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        glu_mlp=("MuseGlimmerTextMLP",),
         causal_lm=("MuseGlimmerForConditionalGeneration",),
         flce_default=True,
     ),
@@ -351,15 +354,18 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     ),
     # Muse Spark. `MuseSparkRMSNorm` multiplies its weight in fp32, and runs weightless (`with_scale`) on the q/k,
     # attention-output, embedding and post-attention norms, which torch's fused kernel serves. The centered norm adds its
-    # `1 + w` in the weight's dtype, the post-FFN and post-expert norms scale before they normalize, the dense
-    # `MuseSparkTextMLP` is built on no released layer, and the head scales its logits before the softcap. The fused
-    # cross-entropy loss folds the logit scale and passes `final_logit_softcapping` into Liger's kernel.
+    # `1 + w` in the weight's dtype, and the post-FFN and post-expert norms scale before they normalize.
+    # `MuseSparkTextMLP` is the same canonical GLU body as Muse Glimmer's, so the spec fuses it for the layers an
+    # `mlp_layer_types` entry makes dense; the release has none, and the routed experts stay the EP layer's. The
+    # head scales its logits before the softcap, and the fused cross-entropy loss folds the logit scale and passes
+    # `final_logit_softcapping` into Liger's kernel.
     LigerFamilySpec(
         model_types=("muse_spark", "muse_spark_text"),
         modeling_module="transformers.models.muse_spark.modeling_muse_spark",
         rms_norm=("MuseSparkRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        glu_mlp=("MuseSparkTextMLP",),
         causal_lm=("MuseSparkForConditionalGeneration",),
         flce_default=True,
     ),
