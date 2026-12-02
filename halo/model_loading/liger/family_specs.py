@@ -55,6 +55,10 @@ class LigerFamilySpec:
     # Whether Liger's generic rotary computes this family's `apply_rotary_pos_emb`. False for every
     # partial, interleaved, mrope, YARN or per-layer-type rotary.
     rope: bool = False
+    # The family's `apply_rotary_pos_emb` rotates one tensor at a time, `(x * cos) + (rotate_half(x) * sin)`,
+    # which Liger's two-tensor kernel cannot express; `halo/kernels/fused_rope.py` serves that shape in one
+    # pass and hands every call it declines back to the family's own function. Mutually exclusive with `rope`.
+    rope_single: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
     # True when `causal_lm` also patches the family's multimodal wrapper class (e.g. `Gemma4ForConditionalGeneration`),
@@ -91,6 +95,11 @@ class LigerFamilySpec:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
         if self.wrapper_causal_lm and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares wrapper_causal_lm but no causal_lm")
+        if self.rope and self.rope_single:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} declares both rope and rope_single: a family's "
+                f"rotary takes one tensor or two, and either swap of the same function would win at random."
+            )
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_casting_mode="
@@ -268,13 +277,16 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("rms_norm",),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off). `geglu` is taken over for `Gemma4TextMLP`, the dense MLP beside
-    # every layer's experts: upstream's swap never checks the activation. The fused head contracts the
-    # hidden states with `lm_head.weight` through Liger's fused linear cross-entropy with
-    # `final_logit_softcapping` so the 256k logit plane is never materialised in training.
+    # `geglu` is taken over for `Gemma4TextMLP`, the dense MLP beside every layer's experts: upstream's swap
+    # never checks the activation. `rope_single` fills the one role upstream leaves eager, because
+    # `Gemma4TextAttention` calls `apply_rotary_pos_emb(query, cos, sin)` on the query and the key separately
+    # and Liger's kernel takes both tensors at once. The fused head contracts the hidden states with
+    # `lm_head.weight` through Liger's fused linear cross-entropy with `final_logit_softcapping` so the 256k
+    # logit plane is never materialised in training.
     LigerFamilySpec(
         model_types=("gemma4_text",),
         modeling_module="transformers.models.gemma4.modeling_gemma4",
+        rope_single=True,
         rms_norm=("Gemma4RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",

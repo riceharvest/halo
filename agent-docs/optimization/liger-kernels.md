@@ -163,7 +163,7 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | Qwen3-Next | `qwen3_next` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: dense + shared-expert `Qwen3NextMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm |
-| Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
+| Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off. Fills the rotary role, which upstream leaves off: `Gemma4TextAttention` calls a single-tensor `apply_rotary_pos_emb(x, cos, sin)` on the query and then the key, and Liger's kernel takes both tensors at once, so `rope_single` binds Halo's [single-tensor kernel](#single-tensor-rotary) |
 
 `delegates_to_upstream` makes that a build-time contract: the upstream applier is looked up in liger-kernel's
 own registry (a family it stops covering fails at import), the delegating applier re-exports upstream's exact
@@ -181,6 +181,30 @@ EP layer adopts unchanged, so `swiglu` is not forced off under EP for them.
 Measured on a 4-layer Qwen3.5-MoE under the EP layer: loss 6.95971 unfused vs 6.95981 fused (1.4e-5
 relative), shared-expert gradients at cosine 0.99947 and norm ratio 1.0065
 (`tests/gpu/kernels/test_liger_family_kernels.py`).
+
+### Single-tensor rotary
+
+Some families rotate one tensor at a time. Their `apply_rotary_pos_emb(x, cos, sin, unsqueeze_dim)` is
+`(x * cos) + (rotate_half(x) * sin)`, where `rotate_half` splits the head dimension in two and negates the
+leading half, and the attention calls it once for the query and once for the key. As eager ops that is five
+kernels per call, and Liger's generic rotary cannot serve it: `liger_rotary_pos_emb(q, k, cos, sin, ...)` takes
+both tensors, so a single-tensor call site would hand it `cos` as its key.
+
+A spec declaring `rope_single` binds `halo/kernels/fused_rope.py` instead. One program writes both halves of
+one head dimension, so the embedding is a single launch per call and its adjoint is the same pass read
+backwards; `cos` and `sin` take no gradient and are not saved. The kernel knows nothing of `transformers`,
+so the applier hands it the family's own function as the reference and every call it declines runs
+there: off CUDA, in a dtype other than bf16/fp16/fp32, at an odd head dimension, on a non-contiguous
+operand, or when the head axis is not the one `cos` was unsqueezed against. `rope_decline_reason` returns
+which of those applies, and `single_tensor_rope` refuses a module whose leading parameters are not
+`x, cos, sin`, which is how an upstream applier that already claimed the role is caught instead of stacked.
+`HALO_FUSED_ROPE=0` turns the fused path off.
+
+Gemma 4 is the family that uses it. `tests/cpu/kernels/test_fused_rope.py` runs the kernel through Triton's
+interpreter — the forward against the definition, the adjoint against autograd's derivative and
+`torch.autograd.gradcheck` in fp64 — because `@triton.jit` binds the interpreter when the decorator runs.
+No GPU has run this kernel, so its bf16 numerics and its cost against eager are unmeasured; the interpreter
+raises on bf16 itself, which is why the fp16 path stands in for it there.
 
 ### Routed experts
 
@@ -252,7 +276,7 @@ resolved applier's signature does not accept is dropped with a warning naming it
 
 | Kernel | Default | Notes |
 |---|---|---|
-| `rope` | On | Fused rotary embedding. Auto-off whenever the resolved applier's own `rope` parameter defaults to `False`, where the family's rotary (partial, mrope, YARN) has no Liger kernel. Read off the signature, not a model_type list, so a family added upstream later is covered. An explicit `rope: true` bypasses the auto-off: a Halo-spec family whose rotary Liger does not compute refuses it with `NotImplementedError` (`halo/model_loading/liger/applier.py`), while an upstream-only applier receives the flag as-is |
+| `rope` | On | Fused rotary embedding. Auto-off whenever the resolved applier's own `rope` parameter defaults to `False`, where the family's rotary (partial, mrope, YARN) has no Liger kernel. Read off the signature, not a model_type list, so a family added upstream later is covered. An explicit `rope: true` bypasses the auto-off: a Halo-spec family whose rotary Liger does not compute refuses it with `NotImplementedError` (`halo/model_loading/liger/applier.py`), while an upstream-only applier receives the flag as-is. A spec declaring `rope_single` serves the flag with Halo's own [single-tensor kernel](#single-tensor-rotary) instead, and `HALO_FUSED_ROPE=0` runs the family's own function |
 | `rms_norm` | On | Fused RMS normalization. Also covers a family's gated (GDN) norm where its spec declares one, so one knob turns both norm kernels |
 | `swiglu` | On | Auto-off where the applier's own default is `False` (GptOss, whose upstream applier has no SwiGLU patch block; Qwen3-VL), and where an upstream applier's expert-FFN swap is replaced by an EP layer, which runs Halo's own fused GLU combine instead. A Halo spec patches the dense and shared-expert MLPs, which survive EP ([EP behavior](#ep--cp--tp--pp-behavior)). Forced off, even when requested, wherever upstream's swap would reach [routed experts Halo does not wrap](#routed-experts) |
 | `geglu` | On | Gemma 4. Served by Halo's spec on the always-on dense `Gemma4TextMLP`, which survives the EP layer, so it is not forced off under EP |

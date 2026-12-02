@@ -77,9 +77,15 @@ class LigerApplier:
         spec = self.spec
         loss_defaults = {"cross_entropy": not spec.flce_default, "fused_linear_cross_entropy": spec.flce_default}
         if self.upstream is not None:
+            declared = {}
             for name, parameter in inspect.signature(self.upstream).parameters.items():
                 if name != "model":
-                    yield name, loss_defaults.get(name, parameter.default)
+                    declared[name] = loss_defaults.get(name, parameter.default)
+            if spec.rope_single:
+                # Upstream names no rotary role for a single-tensor family, or names it off because its
+                # two-tensor kernel is not this family's function; the toolkit's kernel fills it either way.
+                declared["rope"] = True
+            yield from declared.items()
         else:
             yield "rope", spec.rope
             yield "cross_entropy", loss_defaults["cross_entropy"]
@@ -100,7 +106,7 @@ class LigerApplier:
         # Under delegation the rotary is upstream's where its own default serves the family; refuse
         # otherwise, since an upstream applier may only warn and patch nothing.
         upstream_serves_rope = self.upstream is not None and self.defaults.get("rope") is True
-        if flags.get("rope") and not spec.rope and not upstream_serves_rope:
+        if flags.get("rope") and not (spec.rope or spec.rope_single) and not upstream_serves_rope:
             raise NotImplementedError(
                 f"rope is not implemented for {spec.model_types[0]}: its rotary (partial, "
                 f"interleaved, mrope, YARN or per-layer-type) is not what Liger's kernel computes. "

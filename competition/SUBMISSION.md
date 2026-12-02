@@ -15,10 +15,10 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Six optimisations for `google/gemma-4-26B-A4B-it`, to be measured against `3a2f14ed` on the reference
+Seven optimisations for `google/gemma-4-26B-A4B-it`, to be measured against `db5cca3f` on the reference
 row `gemma4-26b-a4b-sft-ep2`: 2x B300, one node, EP2, ultrachat, gradient checkpointing off in the row's
-config. The first, second, fourth, fifth and sixth are on by default, so the row shows them; the third is
-opt-in and needs a measurement of its own.
+config. The first, second, fourth, fifth, sixth and seventh are on by default, so the row shows them; the
+third is opt-in and needs a measurement of its own.
 
 1. Fused softcap cross-entropy for the multimodal wrapper. `halo/model_loading/liger/family_specs.py`
    gives `gemma4_text` `causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")`,
@@ -55,6 +55,13 @@ opt-in and needs a measurement of its own.
    then 2, 4, 8 and 16 at 4k, 8k, 16k and 32k, with the transient logits held at 1 GiB. Both are arithmetic
    on the head's shape and Liger's own formula; neither is a measurement, and the loss is unchanged apart
    from the number of fp32 accumulation steps.
+7. A single-tensor fused rotary, the one Liger role this family cannot serve. `Gemma4TextAttention` calls
+   `apply_rotary_pos_emb(x, cos, sin)` on the query and then on the key, and Liger's kernel takes both at
+   once, so upstream leaves the role off. `halo/kernels/fused_rope.py` writes both halves of one head
+   dimension from a single program — one launch per call where eager builds `rotate_half`'s slices and
+   negation and then multiplies and adds — and its adjoint is the same pass read backwards. `family_specs.py`
+   gives `gemma4_text` `rope_single=True`, and `fused_modules.py` binds the kernel over the family's own
+   function, which stays the fallback for every call the kernel declines (`HALO_FUSED_ROPE=0` turns it off).
 
 ## Result
 
@@ -69,7 +76,7 @@ seed.
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-sft-ep2 --base 3a2f14edf675a35eb8330a781918df6909521524
+python scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-sft-ep2 --base db5cca3f2f529557a50dc9c76d116469dfbbdb32
 python scripts/benchmarks/reference/compare.py report <root>/results/gemma4-26b-a4b-sft-ep2
 ```
 
@@ -100,6 +107,12 @@ are also Halo's own code at `base_commit`, reused as they are.
   before.
 - The 256-slot tile is sized for an SM100 part and was not measured on H100, H200 or B200. The
   `grouped_mm` guard changes nothing when both operands are trainable.
+- The fused rotary has run only under Triton's interpreter, on CPU: the forward against the definition, the
+  adjoint against autograd, and `torch.autograd.gradcheck` in fp64. No GPU has executed it, so its bf16
+  numerics and its cost against eager are unmeasured, and the interpreter itself raises on bf16. Its fast
+  path is gated on the head axis being the one `cos` is unsqueezed against and on contiguous operands, and
+  everything it declines runs the family's own function, so it is exact where it applies and absent where
+  it does not.
 - What is checked here is the CPU suite:
   `tests/cpu/parallelism/test_fused_glu_activation_gates.py`,
   `tests/cpu/model_loading/test_liger_head_transform.py` and

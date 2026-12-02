@@ -18,6 +18,7 @@ from halo.kernels.fused_glu import (
     packed_glu_linear_enabled,
     resolve_fused_glu_mul,
 )
+from halo.kernels.fused_rope import single_tensor_rope
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -245,6 +246,12 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     if flags.get("rope") and spec.rope:
         module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
+
+    # A single-tensor rotary is Halo's own kernel, so the family keeps its function as the reference the
+    # fused path declines to; `single_tensor_rope` refuses a module whose role another applier already claimed.
+    if flags.get("rope") and spec.rope_single:
+        module.apply_rotary_pos_emb = single_tensor_rope(module.apply_rotary_pos_emb)
+        patched.append("RoPE(single-tensor)")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)

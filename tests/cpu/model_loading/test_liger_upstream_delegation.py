@@ -123,8 +123,20 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     else:
         assert parameters["cross_entropy"].default is True
         assert parameters["fused_linear_cross_entropy"].default is False
-    for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
+    for name in (
+        set(upstream)
+        - {"cross_entropy", "fused_linear_cross_entropy", "model"}
+        - {
+            # A spec that fills the rotary role itself turns it on where upstream leaves it off, so `rope` joins the
+            # loss keys as a default the toolkit decides rather than mirrors.
+            "rope" if spec.rope_single else ""
+        }
+    ):
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
+    if spec.rope_single:
+        # Upstream declares it off because its two-tensor kernel is not this family's function.
+        assert upstream["rope"].default is False
+        assert parameters["rope"].default is True
 
 
 def test_the_moe_families_add_their_shared_expert_mlp():
