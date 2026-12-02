@@ -68,10 +68,10 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --json_out /tmp/opt_mistral_bench.json"       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --device cuda:0 --json_out /tmp/opt_mistral_bench.json"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: "B200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: 1        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -84,18 +84,18 @@ run:
 result:
   metric: "effective BF16 weight load throughput (GiB/s) from FP8 checkpoint with zero offline conversion"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "GiB/s"
-  baseline: 0.212   # headline number WITHOUT your change (base commit, or the base model)
-  value: 0.387      # the same WITH it
+  baseline: 0.249   # headline number WITHOUT your change (base commit, or the base model)
+  value: 7.29       # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "CPU measurement on a synthetic Mistral-Small-4-shaped FP8 checkpoint, seed 42, three repeats per side in one process (109M params static, 14.7M block; SHA-256 bit-identical on all 20 tensors; the offline conversion writes 208 MiB and 28 MiB of BF16 the streamed side does not write; host-to-device bytes 218112000 against 109060640 and 29368320 against 14691840). The JSON both points came from is competition/artifacts/opt_mistral_bench_cpu.json. No GPU measurement yet: the fused dequant kernel is checked bit for bit under Triton's interpreter and by a GPU test that has not run, and run.hardware is empty."    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "Measured on 1x NVIDIA B200 (sm_100) via Modal in public.ecr.aws/whitecircle/halo:blackwell-1.3.0 on a synthetic Mistral-Small-4-shaped FP8 checkpoint (cuda:0, seed 42, 3 repeats per side in one process: 109M params static, 14.7M params block-128). SHA-256 bit-identical on all 20/20 tensors on both modes (static 6f27d90e..., block 5db5c71f...). Offline conversion writes 208.01 MiB / 28.01 MiB of BF16 disk that the streamed path eliminates (0.0 MiB); PCIe H2D wire traffic falls 50.0% (218.1 MB -> 109.1 MB static; 29.4 MB -> 14.7 MB block). Static streaming median 0.0279 s (7.290 GiB/s, 29.29x vs 0.8161 s offline convert+load, and 1.78x faster than even the 0.0496 s pre-converted BF16 load alone). Full JSON in competition/artifacts/opt_mistral_bench_b200.json."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "static FP8 (109M params, CPU)", baseline: 0.212, value: 0.387}
-    - {label: "block FP8 128x128 (14.7M params, CPU)", baseline: 0.265, value: 0.426}
+    - {label: "static FP8 (per-tensor scalar + per-expert 1-D scales, B200)", baseline: 0.249, value: 7.29}
+    - {label: "block-scaled FP8 (weight_scale_inv 128x128 grid, B200)", baseline: 0.185, value: 1.444}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -171,10 +171,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/artifacts/opt_mistral_bench_cpu.json"]       # paths with logs, traces or profiles
+artifacts: ["competition/artifacts/opt_mistral_bench_b200.json", "competition/artifacts/opt_mistral_bench_cpu.json"]       # paths with logs, traces or profiles
 agents: [{name: "Mistral Vibe", model: "deepseek-v4-1-flash-1017"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "The measured runs are a synthetic checkpoint, not the release, so they say nothing about how the real shards load from disk. No GPU was available to measure on: the pinned ring, its slot reuse, the straight read into a slot, the shard read order and the prefetcher are covered by CPU tests that stand a fake event in for the CUDA one; the two fused dequant kernels are checked bit for bit against the eager path under Triton's interpreter, which narrows a store by truncation where a device rounds, so no device run has produced these weights yet; and the two device streams and the asynchronous host-to-device copy are checked by reading the code only. run.hardware is empty for that reason. run.command names a script this branch adds, so it cannot be replayed on base_commit; the script measures both sides in one process. The moe_route_sort tile change is untimed. An FP8 checkpoint whose scale layout matches neither a per-tensor scalar, a per-expert 1-D scale, a 2-D block grid nor a 3-D block grid is refused with an error."     # free form: where it does not help, what it costs, what you did not test
+limitations: "The measured B200 runs use a synthetic 109M-parameter Mistral-Small-4-shaped FP8 checkpoint rather than the full 119B release shards on disk, so storage-level I/O scaling on full-size shards is not yet timed. On tiny synthetic shards (104 MiB static, 14 MiB block) the first repeat includes Triton JIT compilation warmup (1.865 s) before steady-state repeats drop to 0.0279 s and 0.0235 s, and the threaded pinned prefetcher adds thread-wakeup overhead relative to serial reads on sub-30 ms checkpoints (reported honestly in diagnostics.<mode>.prefetch). run.command names a script this branch adds, so it cannot be replayed on base_commit; the script measures both offline convert+load and streaming load in one process. The moe_route_sort tile change is untimed. An FP8 checkpoint whose scale layout matches neither a per-tensor scalar, a per-expert 1-D scale, a 2-D block grid nor a 3-D block grid is refused with an error."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

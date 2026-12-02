@@ -1,0 +1,114 @@
+{
+  "metric": "effective BF16 weight load throughput (GiB/s) from FP8 checkpoint with zero offline conversion",
+  "unit": "GiB/s",
+  "points": [
+    {
+      "label": "static FP8 (per-tensor scalar + per-expert 1-D scales)",
+      "baseline": 0.249,
+      "value": 7.29
+    },
+    {
+      "label": "block-scaled FP8 (weight_scale_inv grid)",
+      "baseline": 0.185,
+      "value": 1.444
+    }
+  ],
+  "repeats": 3,
+  "seed": 42,
+  "conditions": "synthetic Mistral-Small-4-shaped FP8 checkpoint on cuda:0; each point measures the offline FP8 -> BF16 conversion + BF16 load and the streaming load in the same process, and asserts SHA-256 bit-identity of every loaded tensor between them",
+  "diagnostics": {
+    "static": {
+      "mode": "static",
+      "device": "cuda:0",
+      "dequant_device": "cuda",
+      "ep_ranks": 1,
+      "total_params": 109056000,
+      "bf16_gib": 0.2031,
+      "fp8_checkpoint_mib": 104.01,
+      "baseline_extra_disk_mib": 208.01,
+      "streaming_extra_disk_mib": 0.0,
+      "baseline_median_s": 0.8161,
+      "baseline_convert_median_s": 0.7767,
+      "baseline_load_median_s": 0.0496,
+      "baseline_gib_per_s": 0.249,
+      "baseline_rep_s": [
+        0.8413,
+        0.8161,
+        0.8001
+      ],
+      "streaming_available": true,
+      "h2d_wire_bytes_baseline_bf16": 218112000,
+      "streaming_median_s": 0.0279,
+      "streaming_rep_s": [
+        1.8652,
+        0.0279,
+        0.0235
+      ],
+      "streaming_gib_per_s": 7.29,
+      "speedup": 29.287,
+      "h2d_wire_bytes_streaming": 109060640,
+      "wire_bytes_source": "loader_stats",
+      "wire_saving_pct": 50.0,
+      "staging_bytes": 67109120,
+      "dequant_bytes": 218103808,
+      "fp8_streamed": 16,
+      "tensors_verified": 20,
+      "sha256_bit_identical": true,
+      "combined_sha256": "6f27d90e11a447d2f0ca4df2aecbf7cd2acf7312f0d2f48c9480bae319d8209f",
+      "prefetch": {
+        "serial_median_s": 0.0213,
+        "pinned_prefetch_median_s": 0.0264,
+        "speedup": 0.806,
+        "repeats": 3
+      }
+    },
+    "block": {
+      "mode": "block",
+      "device": "cuda:0",
+      "dequant_device": "cuda",
+      "ep_ranks": 1,
+      "total_params": 14684160,
+      "bf16_gib": 0.0274,
+      "fp8_checkpoint_mib": 14.02,
+      "baseline_extra_disk_mib": 28.01,
+      "streaming_extra_disk_mib": 0.0,
+      "baseline_median_s": 0.1478,
+      "baseline_convert_median_s": 0.1321,
+      "baseline_load_median_s": 0.0146,
+      "baseline_gib_per_s": 0.185,
+      "baseline_rep_s": [
+        0.1449,
+        0.1478,
+        0.171
+      ],
+      "streaming_available": true,
+      "h2d_wire_bytes_baseline_bf16": 29368320,
+      "streaming_median_s": 0.0189,
+      "streaming_rep_s": [
+        0.0162,
+        0.0422,
+        0.0189
+      ],
+      "streaming_gib_per_s": 1.444,
+      "speedup": 7.806,
+      "h2d_wire_bytes_streaming": 14691840,
+      "wire_bytes_source": "loader_stats",
+      "wire_saving_pct": 49.97,
+      "staging_bytes": 4195328,
+      "dequant_bytes": 29360128,
+      "fp8_streamed": 16,
+      "tensors_verified": 20,
+      "sha256_bit_identical": true,
+      "combined_sha256": "5db5c71f5f0397d909c9be6e16c09086b5dce794717c4afc4564ac40bea69584",
+      "prefetch": {
+        "serial_median_s": 0.0062,
+        "pinned_prefetch_median_s": 0.025,
+        "speedup": 0.249,
+        "repeats": 3
+      }
+    }
+  },
+  "skipped": [],
+  "baseline": 0.249,
+  "value": 7.29
+}

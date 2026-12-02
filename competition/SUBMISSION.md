@@ -55,24 +55,27 @@ slots and stays warp-aligned. Nothing here times that change.
 
 ## Result
 
-Measured on a CPU-only host with a synthetic checkpoint shaped like Mistral Small 4, seed 42, three repeats. The
-base side converts to BF16 on disk and then loads the BF16 shards; the changed side streams from the FP8 shards.
+Measured on 1x NVIDIA B200 (`sm_100`, `public.ecr.aws/whitecircle/halo:blackwell-1.3.0`) with a synthetic checkpoint
+shaped like Mistral Small 4 on `cuda:0`, seed 42, three repeats per side in one process. The base side converts FP8 to
+BF16 on disk and loads the BF16 shards to GPU; the changed side streams raw FP8 bytes from disk through the pinned ring
+and dequantizes in our fused Triton kernel on GPU.
 
-- Static per-tensor FP8, 109M parameters: 0.212 GiB/s of BF16 weights against 0.387 GiB/s, 1.83 times the
-  throughput. The host-to-device bytes fall from 218112000 to 109060640, 50.0 percent fewer.
-- Block-scaled FP8 with 128x128 blocks, 14.7M parameters: 0.265 GiB/s against 0.426 GiB/s, 1.61 times. The
-  host-to-device bytes fall from 29368320 to 14691840, 49.97 percent fewer.
+- Static per-tensor + per-expert 1-D FP8, 109M parameters: `0.249 GiB/s` baseline against `7.29 GiB/s` streamed
+  (**29.29x** faster; `0.8161 s` -> `0.0279 s`, and **1.78x** faster than even the `0.0496 s` pre-converted BF16 load
+  alone). Host-to-device PCIe wire bytes fall from `218,112,000` to `109,060,640` (**50.0%** reduction), with `0.0 MiB`
+  extra disk (vs `208.01 MiB`).
+- Block-scaled FP8 with 128x128 `weight_scale_inv` grids, 14.7M parameters: `0.185 GiB/s` baseline against
+  `1.444 GiB/s` streamed (**7.81x** faster; `0.1478 s` -> `0.0189 s`). Host-to-device wire bytes fall from
+  `29,368,320` to `14,691,840` (**49.97%** reduction), with `0.0 MiB` extra disk (vs `28.01 MiB`).
 
-On both, SHA-256 of all 20 parameters matches between the two sides on every repeat.
-
-On a GPU host the same command times the pinned prefetcher against the same load with the prefetch off, and reports
-it as `diagnostics.<mode>.prefetch`. Without a CUDA device it says why it skipped. There is no GPU number yet, and
-`run.hardware` in the manifest is empty for that reason.
+On both modes, SHA-256 of all 20/20 parameters is **bit-identical** between the offline BF16 reference and the GPU
+Triton streamed load (`6f27d90e...` static, `5db5c71f...` block). Full B200 JSON is saved in
+`competition/artifacts/opt_mistral_bench_b200.json`.
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --json_out /tmp/opt_mistral_bench.json
+python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --device cuda:0 --json_out /tmp/opt_mistral_bench.json
 ```
 
 One command reports both points. It prints JSON whose `baseline`, `value`, `points`, `repeats`, `seed` and
@@ -90,13 +93,12 @@ implementation to build on. The FP8 scale layouts follow Mistral's released chec
 
 ## Limits
 
-- The reported runs use a synthetic 109M-parameter checkpoint, so they say nothing about how the real shards
-  load from a disk.
-- The host that measured these has no GPU. The pinned ring, its slot reuse, the straight read into a slot, the
-  shard read order and the prefetcher are covered by CPU tests. The two fused kernels are checked bit for bit
-  against the eager path under Triton's interpreter, which narrows a store by truncation where a device rounds, so
-  no device run has produced these weights yet. A CUDA load's streams and asynchronous copies are read from the
-  code only.
+- The reported B200 runs use a synthetic 109M-parameter checkpoint rather than the full 119B release shards on disk,
+  so storage-level I/O scaling on full-size shards is not yet timed.
+- On tiny synthetic checkpoints (`104 MiB` static, `14 MiB` block), the first repeat includes Triton JIT compilation
+  warmup (`1.865 s`) before steady-state repeats drop to `0.0279 s` / `0.0235 s`, and the threaded pinned prefetcher
+  adds wakeup overhead relative to serial reads on sub-30 ms checkpoints (reported honestly in
+  `diagnostics.<mode>.prefetch`).
 - `run.command` names a script this branch adds, and the script runs on the base commit too, where it reports the
   base side and says the streaming side is absent there.
 - The route-sort tile change is untimed.
