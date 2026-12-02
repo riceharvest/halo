@@ -44,8 +44,12 @@ description: >-
   chunk k-1 broadcasts; the packed wire alternates its NCCL streams from chunk to chunk and waits on that stream's own
   event instead of syncing an idle one; the intermediate snapshot sync between chunks is skipped while an update is
   open; a chunk's layout is planned once per chunk signature and reused, so a repeated chunk costs a dict lookup and
-  concatenates in its members' dtype rather than byte by byte; and wait_for_calls wakes on a condition variable
-  instead of polling. SFT step time, which the
+  concatenates in its members' dtype rather than byte by byte; wait_for_calls wakes on a condition variable
+  instead of polling; and the chunk budget and the packed geometry the engine is told at
+  /init_weight_transfer_engine are one number (HALO_WEIGHT_SYNC_CHUNK_MB, 1.5 GiB), where a chunk above the declared
+  geometry was a receive buffer the engine never expected. At the gigabyte each of gpt-oss-20b's 24 expert layers was
+  cut in two, 48 chunks with 24 of them 51% empty; 1.5 GiB carries a whole layer per chunk, so the push drops from 52
+  chunks to 27 and the chunk capacity left unused falls from 25.1% to 3.8%. SFT step time, which the
   gpt-oss-20b-sft-ep2 row measures in tokens/s/GPU: 256-slot tiles in halo/kernels/moe_route_sort.py cut the bitonic
   sort's register pressure 4x and keep every SM100 SM fed, and halo/kernels/grouped_mm.py saves mat_a or mat_b only
   when the other operand's gradient needs it, freeing expert-MLP activation memory at the batch:max points of the
@@ -171,7 +175,9 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:          # anyone else's published work you reused. You only get credit for what you add on top.
+  - "vLLM: one buffer-sized packed chunk layout shared by the sender and the consumer, split at the cut - https://github.com/vllm-project/vllm/pull/68043"
+  - "verl: a chunk budget sized deliberately against memory rather than at the engine's smallest - https://github.com/verl-project/verl/pull/7873"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -188,12 +194,17 @@ notes: >-
   pack-plan commit after them, the SFT work in bf38e212. The CPU tests that cover the pushed path are
   tests/cpu/weight_sync/test_packed_pipeline.py, test_server_calls.py, test_chunk_staging.py, test_pipeline_invariants.py
   and test_pack_plan.py; bit-identical serving after an unchanged push is
-  tests/gpu/trainers/grpo/test_weight_push_exact.py.
+  tests/gpu/trainers/grpo/test_weight_push_exact.py. The 52 and 27 chunk counts are counted, not timed: the shipped rule
+  replayed over gpt-oss-20b's 411 parameters at their real byte sizes, in the push order the trainer uses (the 24 expert
+  layers first, then the dense tower). The same replay at 1 GiB reproduces the 52 a recorded pack plan for this model
+  reports independently. 27 is one above the 26 that 41.83 GB of weights need in 1.5 GiB chunks, so the remaining
+  saving is in bytes, not in chunk count, and nothing here is a GPU measurement.
 limitations: >-
   The pushed payload does not shrink: a step still sends the whole model, about 42 GB of bf16 weights for
-  gpt-oss-20b, so a step whose sampling dominates its push shows no change. Double buffering holds up to two 1 GiB
-  pack arenas per rank instead of one transient chunk buffer, so a rank that is already at its memory ceiling gains
-  nothing from it. The weight-sync changes only shorten the push of a GRPO online run; SFT does not push weights, and
+  gpt-oss-20b, so a step whose sampling dominates its push shows no change. The geometry that halves the chunks
+  costs memory at both ends: the engine reserves two packed buffers of 1.5 GiB, 3 GiB where it reserved 2, and the
+  forwarding rank keeps up to two pack arenas of at least one chunk, 3 GiB where it kept 2, so a rank that is already
+  at its memory ceiling gains nothing from this. The weight-sync changes only shorten the push of a GRPO online run; SFT does not push weights, and
   the SFT step-time work this branch also carries is described above but is not what `result` reports. Nothing has
   been measured on a Hopper or Blackwell node yet, so `run.hardware`, `run.minutes`, every number in `result` and
   every point are left empty rather than estimated.

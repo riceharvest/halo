@@ -28,6 +28,13 @@ syncing an idle one; the snapshot sync between chunks is skipped while an update
 once per chunk signature and reused, so a repeated chunk costs a dict lookup and concatenates in its members' dtype
 rather than byte by byte; and `wait_for_calls` wakes on a condition variable instead of polling.
 
+The chunk budget is the packed geometry the client declares at `/init_weight_transfer_engine`: one number, 1.5 GiB. A
+chunk larger than the geometry it was declared with would ride a buffer the engine never expected. At the gigabyte,
+each of gpt-oss-20b's 24 expert layers was cut in two. The 1012.5 MiB `gate_up_proj` closed a chunk on its own, and
+the 505.8 MiB `down_proj` rode one 51% empty. One and a half gigabytes carries a whole layer per chunk: 24 chunks
+where 48 carried the same bytes, and the whole model's push falls from 52 chunks to 27, the chunk capacity left
+unused dropping from 25.1% to 3.8%.
+
 The branch also carries SFT step-time work (`halo/kernels/moe_route_sort.py`, `halo/kernels/grouped_mm.py`,
 `halo/models/gradient_checkpointing_plan.py` and its callback), measured by the `gpt-oss-20b-sft-ep2` row. It is
 described in the manifest and is not what `result` reports.
@@ -61,15 +68,20 @@ Run both in a checkout of `base_commit` and in this branch, each with its own `-
 
 ## What it builds on
 
-Nothing beyond Halo itself: both changes are new code here, and the packed broadcast they extend was already in Halo's
-base commit, vendored from vLLM v0.18.0 (Apache-2.0).
+Two ideas from published work shape the chunk change, and no code of theirs is copied: vLLM's one buffer-sized packed
+chunk layout shared by the sender and the consumer, split at the cut
+([#68043](https://github.com/vllm-project/vllm/pull/68043)), and verl's chunk budget sized deliberately against memory
+rather than at the engine's smallest ([#7873](https://github.com/verl-project/verl/pull/7873)). Everything else is new
+code here, and the packed broadcast both changes extend was already in Halo's base commit, vendored from vLLM v0.18.0
+(Apache-2.0).
 
 ## Limits
 
 The payload does not shrink: a step still sends the whole model, so a step whose sampling dominates its push shows no
-change. Double buffering keeps up to two 1 GiB pack arenas per rank resident where one chunk buffer came and went, so
-a rank already at its memory ceiling gains nothing from it. Only the push of an online GRPO step is shortened; SFT
-does not push weights.
+change. The geometry that halves the chunks costs memory at both ends. The engine reserves two packed buffers of it,
+3 GiB where it reserved 2. The forwarding rank keeps up to two pack arenas of at least one chunk, 3 GiB where it
+kept 2. A rank already at its memory ceiling gains nothing from this. Only the push of an online GRPO step is
+shortened; SFT does not push weights.
 
 ## Acknowledgment
 

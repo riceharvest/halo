@@ -1,4 +1,4 @@
-"""Pack weights into ~1GB buffers and broadcast each as one NCCL op, alternating CUDA streams (the wire format is
+"""Pack weights into ~1.5 GiB buffers and broadcast each as one NCCL op, alternating CUDA streams (the wire format is
 vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching allocator
 reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
 
@@ -6,11 +6,17 @@ from collections.abc import Callable, Sequence
 
 import torch
 
+from halo.env import env_positive_int
 from halo.weight_sync.pack_plan import PackPlanBook, build_pack_plan, signature_of
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync, bounded_stream_sync
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
-PACKED_BUFFER_BYTES = 1024 * 1024 * 1024
+# One number for the packed wire and the chunk cut into it: a chunk is packed into buffers of this size, and the engine
+# is told the same size once, at /init_weight_transfer_engine, so a chunk above it would carry a buffer it never
+# declared. The two are also what cuts a fused-GLU expert layer in two: at a gigabyte, the 1012.5 MiB
+# ``gate_up_proj`` of a 2880-wide expert stack closed a chunk on its own and its 505.8 MiB ``down_proj`` rode a chunk
+# 51% empty, 48 chunks for one model's experts where 24 hold the same bytes. 1.5 GiB holds one such layer whole.
+PACKED_BUFFER_BYTES = env_positive_int("HALO_WEIGHT_SYNC_CHUNK_MB", 1536) << 20
 PACKED_NUM_BUFFERS = 2
 
 

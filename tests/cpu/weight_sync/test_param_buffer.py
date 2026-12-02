@@ -10,7 +10,7 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from halo.weight_sync.chunking import snapshot_to_sync_device
+from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES, chunk_is_full, snapshot_to_sync_device
 from halo.weight_sync.clients.sglang import SGLangWeightSyncClient
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
@@ -193,19 +193,58 @@ def test_sglang_declares_one_request_per_chunk(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"), [(None, PACKED_BUFFER_BYTES), ("2048", 2 * 2**30), ("0", PACKED_BUFFER_BYTES)]
+_BUDGET_PROBE = (
+    "import halo.weight_sync.chunking as c, halo.weight_sync.clients.vllm as v;"
+    "print('BUDGETS:' + '|'.join(str(n) for n in (c.WEIGHT_SYNC_CHUNK_BYTES, v.PACKED_BUFFER_BYTES)))"
 )
-def test_the_chunk_budget_is_read_once_from_the_env_in_megabytes(monkeypatch, value, expected):
-    """The default is the transport's own packed buffer, the size a chunk is re-packed into on the way out.
-    Read in a fresh interpreter, since the module latches it."""
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, PACKED_BUFFER_BYTES), ("2048", 2 * 2**30), ("768", 768 << 20), ("0", PACKED_BUFFER_BYTES)],
+)
+def test_the_chunk_budget_and_the_packed_geometry_are_one_number(monkeypatch, value, expected):
+    """A chunk is packed into buffers of the geometry the engine is told at /init_weight_transfer_engine, so the budget
+    and the geometry move together: a chunk above it would ride a buffer the engine never declared. Read in a fresh
+    interpreter, since the modules latch it."""
     if value is None:
         monkeypatch.delenv("HALO_WEIGHT_SYNC_CHUNK_MB", raising=False)
     else:
         monkeypatch.setenv("HALO_WEIGHT_SYNC_CHUNK_MB", value)
-    script = "import halo.weight_sync.chunking as c; print('CHUNK_BYTES:' + str(c.WEIGHT_SYNC_CHUNK_BYTES))"
-    [budget] = probe_findings(script, "CHUNK_BYTES:")
+    budget, engine = probe_findings(_BUDGET_PROBE, "BUDGETS:")
     assert int(budget) == expected
+    assert int(engine) == expected, "the chunk budget moved apart from the geometry the engine is told"
+
+
+# gpt-oss-20b's expert stack of one layer as the row pushes it: 32 experts over a 2880-wide hidden and intermediate
+# size in bf16, so a fused gate/up stack of 1012.5 MiB, its 505.8 MiB down projection and the two biases.
+_EXPERTS, _HIDDEN, _INTERMEDIATE, _ITEM_BYTES = 32, 2880, 2880, 2
+_LAYER_EXPERT_BYTES = (
+    _EXPERTS * _HIDDEN * 2 * _INTERMEDIATE * _ITEM_BYTES,
+    _EXPERTS * 2 * _INTERMEDIATE * _ITEM_BYTES,
+    _EXPERTS * _INTERMEDIATE * _HIDDEN * _ITEM_BYTES,
+    _EXPERTS * _HIDDEN * _ITEM_BYTES,
+)
+
+
+def _chunks_for_expert_layers(layers: int, budget: int) -> int:
+    """Chunks ``layers`` of those expert tensors take, layer after layer in wire order, through the client's own rule."""
+    buffered, chunks = 0, 0
+    for _ in range(layers):
+        for nbytes in _LAYER_EXPERT_BYTES:
+            if chunk_is_full(buffered, nbytes, budget):
+                chunks += 1
+                buffered = 0
+            buffered += nbytes
+    return chunks + (buffered > 0)
+
+
+def test_a_whole_expert_layer_rides_one_chunk_at_the_shipped_budget():
+    """One layer is 1519.3 MiB, so the shipped geometry carries a layer per chunk: 24 chunks for 24 layers, where a
+    gigabyte closed the gate/up stack on its own and took 48, half of them 51% empty."""
+    assert sum(_LAYER_EXPERT_BYTES) < WEIGHT_SYNC_CHUNK_BYTES, "the shipped budget no longer holds one expert layer"
+    assert _chunks_for_expert_layers(24, WEIGHT_SYNC_CHUNK_BYTES) == 24
+    assert _chunks_for_expert_layers(24, 1024 << 20) == 48, "the split this budget is set to remove"
 
 
 if __name__ == "__main__":

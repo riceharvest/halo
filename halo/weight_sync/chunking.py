@@ -6,13 +6,21 @@ from collections.abc import Callable, Iterable
 import torch
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_positive_int
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 
-# Read once at import. The forwarding rank holds this plus the largest tensor, which is a chunk of its own; each
-# chunk costs one engine round trip, so a larger budget trades memory for fewer.
-WEIGHT_SYNC_CHUNK_BYTES = env_positive_int("HALO_WEIGHT_SYNC_CHUNK_MB", PACKED_BUFFER_BYTES >> 20) << 20
+# The chunk budget is the packed geometry, read once at import: a chunk is packed into buffers of that size, and the
+# engine is told the same size at /init_weight_transfer_engine, so a chunk above it would carry a buffer the engine
+# never declared. One knob moves both (``HALO_WEIGHT_SYNC_CHUNK_MB``).
+WEIGHT_SYNC_CHUNK_BYTES = PACKED_BUFFER_BYTES
+
+
+def chunk_is_full(buffered_bytes: int, nbytes: int, budget: int) -> bool:
+    """Whether a chunk holding ``buffered_bytes`` closes before taking a member of ``nbytes``, so that no multi-member
+    chunk carries a buffer past ``budget``. An empty chunk never closes, which lets a member larger than the budget
+    open a chunk of its own."""
+    return buffered_bytes > 0 and buffered_bytes + nbytes > budget
+
 
 # A block-FP8 weight and its scale are one co-load group of two, found by dtype and name, as the engine re-derives a
 # layer's kernel tensors only once both have landed.
@@ -111,7 +119,7 @@ def snapshot_to_sync_device(
             f"which needs a last dimension, and the consumer rebuilds it from the declared shape. "
             f"Give the parameter an explicit shape (e.g. (1,)) in the model."
         )
-    if buffered_bytes > 0 and buffered_bytes + weights.nbytes > budget:
+    if chunk_is_full(buffered_bytes, weights.nbytes, budget):
         flush()
     if owned and weights.is_contiguous() and (device is None or weights.device == device):
         return weights
