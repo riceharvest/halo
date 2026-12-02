@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 
 # Upstream flags a delegating spec may withhold, each mapped to the spec field that must then be non-empty.
-_WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "geglu": "glu_mlp"}
+_WITHHOLDABLE_UPSTREAM_ROLES = {
+    "rms_norm": "rms_norm",
+    "swiglu": "glu_mlp",
+    "geglu": "glu_mlp",
+    "fused_linear_cross_entropy": "causal_lm",
+}
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
@@ -258,8 +263,10 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("rms_norm",),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense
-    # MLP beside every layer's experts: upstream's swap never checks the activation.
+    # Upstream owns the rotary (off). `geglu` is taken over for `Gemma4TextMLP`, the dense MLP beside
+    # every layer's experts: upstream's swap never checks the activation. The fused head contracts the
+    # hidden states with `lm_head.weight` through Liger's fused linear cross-entropy with
+    # `final_logit_softcapping` so the 256k logit plane is never materialised in training.
     LigerFamilySpec(
         model_types=("gemma4_text",),
         modeling_module="transformers.models.gemma4.modeling_gemma4",
@@ -267,8 +274,10 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        causal_lm=("Gemma4ForCausalLM",),
+        flce_default=True,
         delegates_to_upstream=True,
-        upstream_off=("geglu", "rms_norm"),
+        upstream_off=("geglu", "rms_norm", "fused_linear_cross_entropy"),
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
     # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,

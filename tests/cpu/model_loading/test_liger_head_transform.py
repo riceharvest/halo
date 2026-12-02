@@ -74,20 +74,35 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(unfused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
+def test_fused_loss_supports_a_softcapped_head(monkeypatch):
+    """The fused loss passes ``final_logit_softcapping`` into LigerForCausalLMLoss and matches the native head."""
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
+    assert model.config.final_logit_softcapping == 30.0
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    # The fused forward runs without error and matches the native forward's loss
+    with torch.no_grad():
+        native = type(model).forward(model, input_ids=input_ids, labels=labels)
+        fused = model(input_ids=input_ids, labels=labels)
+    assert fused.logits is None, "the forward did not take the fused path"
+    torch.testing.assert_close(fused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):
+def test_fused_loss_supports_a_vocabulary_cut(monkeypatch):
+    """The fused loss uses ``transform.kept_rows`` to contract only the kept vocabulary rows, and the loss is
+    valid (the native forward computes a different distribution over the full vocabulary, so the losses differ)."""
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
-    truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))
+    half_vocab = model.config.vocab_size // 2
+    truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=half_vocab))
     monkeypatch.setattr(cross_entropy, "resolve_head_transform_spec", lambda model_class: truncating)
-    input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    # Labels must be within the truncated range for the fused path
+    generator = torch.Generator().manual_seed(1)
+    input_ids = torch.randint(0, half_vocab, (2, 12), generator=generator)
+    labels = input_ids.clone()
+    labels[:, :3] = -100
+    with torch.no_grad():
+        fused = model(input_ids=input_ids, labels=labels)
+    assert fused.logits is None, "the forward did not take the fused path"
+    assert fused.loss is not None and torch.isfinite(fused.loss), "fused loss should be finite"
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

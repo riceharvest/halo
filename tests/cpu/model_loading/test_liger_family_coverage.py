@@ -348,7 +348,19 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    allowed = set()
+    if transform.logit_scale is not None:
+        allowed.add("logit_scale")
+    # The fused loss handles softcap through ``final_logit_softcapping``, so the ``torch.tanh`` the
+    # family's own head applies between ``lm_head`` and ``loss_function`` is accounted for.  Checking
+    # the forward AST catches families whose *default* config has no softcap but whose forward always
+    # contains the guarded softcap expression (Gemma 4).
+    module = importlib.import_module(spec.modeling_module)
+    cls = getattr(module, head_class_name)
+    head_ast = _forward_ast(cls)
+    if {"tanh"} & _attributes_between_head_and_loss(head_ast, head_class_name):
+        allowed.add("tanh")
+    return allowed
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):

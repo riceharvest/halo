@@ -77,10 +77,12 @@ def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
     by_type = {spec.model_types[0]: spec for spec in DELEGATING_SPECS}
     assert by_type["gpt_oss"].upstream_off == ("rms_norm",)
     assert by_type["gpt_oss"].rms_norm == ("GptOssRMSNorm",) and by_type["gpt_oss"].rms_norm_casting_mode == "gemma"
-    assert by_type["gemma4_text"].upstream_off == ("geglu", "rms_norm")
+    assert by_type["gemma4_text"].upstream_off == ("geglu", "rms_norm", "fused_linear_cross_entropy")
     assert by_type["gemma4_text"].rms_norm == ("Gemma4RMSNorm",)
     assert by_type["gemma4_text"].rms_norm_kernel == "native"
     assert by_type["gemma4_text"].glu_mlp == ("Gemma4TextMLP",)
+    assert by_type["gemma4_text"].causal_lm == ("Gemma4ForCausalLM",)
+    assert by_type["gemma4_text"].flce_default is True
     assert "gemma4_text" in dispatch._TOOLKIT_GLU_SURVIVES_EP
     for model_type in ("qwen3_5_moe", "qwen3_next"):
         assert by_type[model_type].upstream_off == ("swiglu",)
@@ -113,9 +115,13 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     upstream = inspect.signature(applier.upstream).parameters
     assert set(parameters) == set(upstream)
     # Liger defaults to FLCE on / CE off; the toolkit's are the reverse, because CE keeps the logits every metric
-    # reads.
-    assert parameters["cross_entropy"].default is True
-    assert parameters["fused_linear_cross_entropy"].default is False
+    # reads — unless the family's spec sets flce_default, which turns FLCE on by default.
+    if spec.flce_default:
+        assert parameters["cross_entropy"].default is False
+        assert parameters["fused_linear_cross_entropy"].default is True
+    else:
+        assert parameters["cross_entropy"].default is True
+        assert parameters["fused_linear_cross_entropy"].default is False
     for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
 
