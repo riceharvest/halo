@@ -10,6 +10,8 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.sortnet import sortnet_row_dest
+from halo.kernels.superopt_configs import route_sort_shape_bucket, triton_launch_kwargs
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 # 256-slot tiles improve SM occupancy and reduce register pressure on SM100 (Blackwell) while staying warp-aligned.
@@ -83,6 +85,21 @@ def _scan_kernel(
     tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
 
 
+@triton.jit
+def _inverse_scatter(s_lane, s_dest, lane, BLOCK_SLOTS: tl.constexpr):
+    """Invert ``s_lane[0..BLOCK_SLOTS-1] -> s_dest`` without a second ``tl.sort``.
+
+    For ``16 <= BLOCK_SLOTS <= 256``, biases ``0..255`` by ``-128`` into signed ``int8`` for an exact ``int32``
+    tensor-core permutation gather; falls back to packed sort only outside that range."""
+    if BLOCK_SLOTS >= 16 and BLOCK_SLOTS <= 256:
+        col16 = tl.arange(0, 16)
+        b = tl.where(col16[None, :] == 0, (lane - 128)[:, None].to(tl.int8), 0).to(tl.int8)
+        a = (s_lane[None, :] == lane[:, None]).to(tl.int8)
+        inv_perm = tl.sum(tl.dot(a, b), axis=1) + 128
+        return tl.gather(s_dest, inv_perm, axis=0)
+    return tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
+
+
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
 def _place_kernel(
     experts_ptr,
@@ -114,15 +131,16 @@ def _place_kernel(
     shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
     s_dest = tl.where(s_local, shift + lane, n_valid)
     s_row = pid * ROWS + s_lane // K_PAD
-    s_slot = s_row * TOP_K + s_lane % K_PAD
+    s_k = s_lane % K_PAD
+    s_exists = (s_row < n_rows) & (s_k < TOP_K)
+    s_slot = s_row * TOP_K + s_k
     tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
     tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
     tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
-    # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
-    # non-local slots last as the sentinel n_valid.
-    dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
-    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
-    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
+    # Direct O(1) scatter for dest_ptr; invert s_lane once via tensor-core gather, then sort each row via sortnet.
+    tl.store(dest_ptr + s_slot, s_dest.to(tl.int32), mask=s_exists)
+    dest = _inverse_scatter(s_lane, s_dest, lane, BLOCK_SLOTS=ROWS * K_PAD)
+    row_dest = sortnet_row_dest(dest, ROWS=ROWS, K_PAD=K_PAD)
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
@@ -151,7 +169,10 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+        launch_cfg = triton_launch_kwargs(
+            "moe_route_sort", route_sort_shape_bucket(n_rows, num_local_experts), device=device
+        )
+        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block, **launch_cfg)
         _scan_kernel[(1,)](
             hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
         )
@@ -171,6 +192,7 @@ class _CountingSort(torch.autograd.Function):
             n_valid,
             LANE_BITS=_LANE_BITS,
             **block,
+            **launch_cfg,
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
