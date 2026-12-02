@@ -10,6 +10,7 @@ from contextlib import AbstractContextManager, nullcontext
 import torch
 
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
+from halo.weight_sync.pack_plan import PackPlanBook
 from halo.weight_sync.transport.packed_broadcast import (
     PACKED_NUM_BUFFERS,
     allocate_send_buffer,
@@ -116,6 +117,7 @@ class PackedChunkStager(ChunkStager):
         self._slot = 0
         self._last_slot: int | None = None
         self._stream: torch.cuda.Stream | None = None
+        self._plans = PackPlanBook()
 
     @property
     def staged_bytes(self) -> int:
@@ -163,7 +165,7 @@ class PackedChunkStager(ChunkStager):
             return arena
 
         with _on(self._stream if caller is not None else None):
-            wire = pack_tensors_into_arena(tensors, get_arena)
+            wire = pack_tensors_into_arena(tensors, get_arena, plans=self._plans)
             if caller is not None:
                 for tensor in tensors:
                     hold_for_stream(tensor, self._stream)
@@ -174,6 +176,7 @@ class PackedChunkStager(ChunkStager):
         self._slot_readers = [[] for _ in range(PACKED_NUM_BUFFERS)]
         self._slot = 0
         self._last_slot = None
+        self._plans.clear()
 
 
 class ArenaChunkStager(ChunkStager):

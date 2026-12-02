@@ -11,7 +11,6 @@ import pytest
 import torch
 
 import halo.weight_sync.clients.vllm as vllm_module
-import halo.weight_sync.staging as staging_module
 import halo.weight_sync.transport.packed_broadcast as packed_module
 from halo.weight_sync.clients.server_calls import AsyncCall, wait_for_calls
 from halo.weight_sync.clients.vllm import VLLMWeightSyncClient
@@ -50,8 +49,8 @@ class _FakeEvent:
 
 
 class _FakeCommunicator:
-    def __init__(self, device: torch.device = torch.device("cpu")):
-        self.device = device
+    def __init__(self, device: torch.device | None = None):
+        self.device = torch.device("cpu") if device is None else device
         self.aborted = False
         self.broadcasts: list[tuple[str, torch.Tensor]] = []
 
@@ -120,7 +119,10 @@ def test_single_tensor_pack_is_zero_copy():
 def test_packed_chunk_stager_double_buffers_arenas_and_waits_only_for_reused_slot():
     stager = PackedChunkStager()
     chunks = [
-        [(f"a{i}", torch.full((32,), float(i + 1), dtype=torch.bfloat16)), (f"b{i}", torch.full((32,), float(i + 10), dtype=torch.bfloat16))]
+        [
+            (f"a{i}", torch.full((32,), float(i + 1), dtype=torch.bfloat16)),
+            (f"b{i}", torch.full((32,), float(i + 10), dtype=torch.bfloat16)),
+        ]
         for i in range(4)
     ]
 

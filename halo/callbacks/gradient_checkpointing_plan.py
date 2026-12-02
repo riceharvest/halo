@@ -239,9 +239,7 @@ def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | 
     return GradientCheckpointingPlan(**raw)
 
 
-def restore_recompute_floor(
-    output_dir: str, fingerprint: dict, num_layers: int, passes: tuple[int, ...] = ()
-) -> int:
+def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int, passes: tuple[int, ...] = ()) -> int:
     """COLLECTIVE: the floor index a previous run's record sets on this run's plan. Each rank reads its own node's copy
     and the world takes the highest floor; an unreadable copy raises on every rank."""
     path = os.path.join(output_dir, RUN_PLAN_FILE)

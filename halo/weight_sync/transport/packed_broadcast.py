@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
+from halo.weight_sync.pack_plan import PackPlanBook, build_pack_plan, signature_of
 from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync, bounded_stream_sync
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
@@ -36,29 +37,16 @@ def hold_for_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
         tensor.record_stream(stream)
 
 
-def _group_packed_tensors(
-    tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES
-) -> list[list[torch.Tensor]]:
-    """Group byte-flattened contiguous views of ``tensors`` into packed wire buffers, closing each group once past
-    ``buffer_size_bytes``."""
-    groups: list[list[torch.Tensor]] = [[]]
-    size = 0
-    for tensor in tensors:
-        flat = tensor.contiguous().view(torch.uint8).view(-1)
-        groups[-1].append(flat)
-        size += flat.numel()
-        if size > buffer_size_bytes:
-            groups.append([])
-            size = 0
-    return [group for group in groups if group]
-
-
 def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES) -> list[torch.Tensor]:
     """``tensors`` concatenated as bytes on the current stream, into buffers that each close once past
     ``buffer_size_bytes``. ``buffer_size_bytes`` and :data:`PACKED_NUM_BUFFERS` are wire parameters the consumer
     unpacks with. A single-tensor group is already contiguous ``uint8`` and is returned zero-copy."""
-    groups = _group_packed_tensors(tensors, buffer_size_bytes)
-    return [group[0] if len(group) == 1 else torch.cat(group, dim=0) for group in groups]
+    plan = build_pack_plan(signature_of(tensors), buffer_size_bytes)
+    buffers: list[torch.Tensor] = []
+    for group in plan.groups:
+        flat = [member.contiguous().view(torch.uint8).view(-1) for member in tensors[group.first : group.end]]
+        buffers.append(flat[0] if group.members == 1 else torch.cat(flat, dim=0))
+    return buffers
 
 
 def pack_tensors_into_arena(
@@ -66,26 +54,16 @@ def pack_tensors_into_arena(
     arena_allocator: Callable[[int], torch.Tensor],
     *,
     buffer_size_bytes: int = PACKED_BUFFER_BYTES,
+    plans: PackPlanBook | None = None,
 ) -> list[torch.Tensor]:
     """Pack ``tensors`` identically to :func:`pack_tensors`, writing multi-tensor groups into a reusable ``uint8``
-    arena supplied by ``arena_allocator(needed_bytes)`` via ``torch.cat(..., out=...)`` to avoid per-chunk allocations.
-    Single-tensor groups are returned zero-copy without touching the arena."""
-    groups = _group_packed_tensors(tensors, buffer_size_bytes)
-    group_sizes = [sum(flat.numel() for flat in group) for group in groups]
-    needed = sum(size for group, size in zip(groups, group_sizes, strict=True) if len(group) > 1)
-    arena = arena_allocator(needed) if needed > 0 else None
-    buffers: list[torch.Tensor] = []
-    offset = 0
-    for group, size in zip(groups, group_sizes, strict=True):
-        if len(group) == 1:
-            buffers.append(group[0])
-            continue
-        assert arena is not None
-        dest = arena[offset : offset + size]
-        torch.cat(group, dim=0, out=dest)
-        buffers.append(dest)
-        offset += size
-    return buffers
+    arena supplied by ``arena_allocator(needed_bytes)`` to avoid per-chunk allocations. Single-tensor groups are
+    returned zero-copy without touching the arena. ``plans`` caches the layout of a chunk already packed before, so a
+    repeated chunk costs a dict lookup."""
+    signature = signature_of(tensors)
+    plan = build_pack_plan(signature, buffer_size_bytes) if plans is None else plans.plan(signature, buffer_size_bytes)
+    arena = arena_allocator(plan.arena_bytes) if plan.arena_bytes > 0 else None
+    return plan.copy_into(tensors, arena)
 
 
 def broadcast_packed(
@@ -120,7 +98,9 @@ def broadcast_packed(
                 )
                 stream_events[slot] = None
         else:
-            bounded_stream_sync(stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort)
+            bounded_stream_sync(
+                stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort
+            )
         with torch.cuda.stream(stream):
             if ready is not None:
                 stream.wait_event(ready)
