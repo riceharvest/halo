@@ -1,6 +1,10 @@
-"""Fused Triton dequantization of a block-scaled expert bank (NVFP4 or MXFP8) to bf16: one kernel reads the packed
-weights and their block scales once and writes the bf16 weights, bit-identical to the eager
-:func:`~halo.kernels.lowp.quantization.dequantize`."""
+"""Fused Triton dequantization to bf16, bit-identical to the eager path it replaces: one kernel reads the packed
+weights and the scales they belong to once and writes the bf16 weights. The block-scaled expert banks (NVFP4 or
+MXFP8) go through :func:`~halo.kernels.lowp.quantization.dequantize`, and the streaming loader's FP8-E4M3 weights,
+scaled per tensor, per expert or per block, through
+:func:`~halo.model_loading.lazy_safetensors.fp8_streaming.dequantize_fp8_tensor`."""
+
+from dataclasses import dataclass
 
 import torch
 import triton
@@ -11,6 +15,9 @@ from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 
 # Output elements per program: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
 FUSED_DEQUANT_BLOCK = 256
+# Column segments per program of the streaming kernels, a multiple of the 128-column block Halo's FP8 checkpoints scale
+# in and wide enough for one cuDNN-free row segment to hide the scale load behind.
+STREAM_DEQUANT_BLOCK = 1024
 # A kernel reads a module-level value only as a constexpr.
 _E8M0_BIAS = tl.constexpr(E8M0_BIAS)
 _E8M0_NAN = tl.constexpr(E8M0_NAN)
@@ -96,3 +103,151 @@ def dequantize_bank_triton(
             data.contiguous(), scales.contiguous(), out, K=in_features, BLOCK_K=FUSED_DEQUANT_BLOCK
         )
     return out
+
+
+@dataclass(frozen=True)
+class RowScale:
+    """One fp32 scale shared by ``rows_per_scale`` consecutive rows of a ``[rows, cols]`` FP8 weight: a per-tensor
+    scalar (``rows_per_scale == rows``) or a per-expert scale over a fused expert bank."""
+
+    rows: int
+    cols: int
+    rows_per_scale: int
+
+
+@dataclass(frozen=True)
+class BlockScale:
+    """The scale of every element of a ``[rows, cols]`` FP8 weight: ``experts`` banks of ``rows_per_expert`` rows, each
+    covered by a ``row_blocks`` x ``col_blocks`` grid of ``block_h`` x ``block_w`` blocks, in that order."""
+
+    rows: int
+    cols: int
+    rows_per_expert: int
+    row_blocks: int
+    col_blocks: int
+    block_h: int
+    block_w: int
+
+
+# ``cols`` and the row-group sizes are runtime arguments, not constexprs: a checkpoint's weights are many widths, and a
+# binary per width is a compile inside a load. A scale slice starts where its expert does, which is not a 16-byte
+# boundary at an odd grid size.
+@triton.jit(do_not_specialize=["rows_per_scale", "COLS"], do_not_specialize_on_alignment=["scale_ptr"])
+def _fp8_row_scale_kernel(
+    data_ptr, scale_ptr, out_ptr, rows_per_scale, COLS, BLOCK_C: tl.constexpr, EVEN: tl.constexpr
+):
+    """Row ``row`` of ``[rows, COLS]``, columns ``[col0, col0 + BLOCK_C)``: its e4m3 byte widened to fp32 and times the
+    one scale its row shares, rounded once to bf16."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    offsets = row * COLS + cols
+    scale = tl.load(scale_ptr + row // rows_per_scale)
+    if EVEN:
+        out = mul_rn(tl.load(data_ptr + offsets).to(tl.float32), scale)
+        tl.store(out_ptr + offsets, out.to(tl.bfloat16))
+    else:
+        mask = cols < COLS
+        out = mul_rn(tl.load(data_ptr + offsets, mask=mask).to(tl.float32), scale)
+        tl.store(out_ptr + offsets, out.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=["rows_per_expert", "row_blocks", "col_blocks", "block_h", "block_w", "COLS"],
+    do_not_specialize_on_alignment=["scale_ptr"],
+)
+def _fp8_block_scale_kernel(
+    data_ptr,
+    scale_ptr,
+    out_ptr,
+    rows_per_expert,
+    row_blocks,
+    col_blocks,
+    block_h,
+    block_w,
+    COLS,
+    BLOCK_C: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    """Row ``row`` of ``[rows, COLS]``, columns ``[col0, col0 + BLOCK_C)``: each element's e4m3 byte times the scale of
+    its block of its expert's ``row_blocks`` x ``col_blocks`` grid, rounded once to bf16."""
+    row = tl.program_id(0).to(tl.int64)
+    # Truncating division: ``row // rows_per_expert`` is the expert bank, the remainder the row inside it.
+    within = row % rows_per_expert
+    scale_rows = scale_ptr + (row // rows_per_expert) * (row_blocks * col_blocks) + (within // block_h) * col_blocks
+    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    offsets = row * COLS + cols
+    if EVEN:
+        out = mul_rn(tl.load(data_ptr + offsets).to(tl.float32), tl.load(scale_rows + cols // block_w))
+        tl.store(out_ptr + offsets, out.to(tl.bfloat16))
+    else:
+        mask = cols < COLS
+        scales = tl.load(scale_rows + cols // block_w, mask=mask)
+        out = mul_rn(tl.load(data_ptr + offsets, mask=mask).to(tl.float32), scales)
+        tl.store(out_ptr + offsets, out.to(tl.bfloat16), mask=mask)
+
+
+def dequantize_stream_triton(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    layout: RowScale | BlockScale,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """bf16 ``weight.shape`` of a contiguous CUDA FP8-E4M3 weight scaled by ``layout``, in one pass that reads each
+    byte and the fp32 scale it belongs to and writes the result.
+
+    Bit-identical to widening the weight to fp32, multiplying and rounding once to bf16, as
+    :func:`~halo.model_loading.lazy_safetensors.fp8_streaming.dequantize_fp8_tensor` does: the product is IEEE fp32
+    (``mul_rn``, subnormals kept) and the narrowing rounds to nearest even.
+    """
+    if out_dtype != torch.bfloat16:
+        raise ValueError(f"the streaming dequant kernel writes bf16, not {out_dtype}")
+    if scale.dtype != torch.float32:
+        raise ValueError(f"the streaming dequant kernel takes an fp32 scale, not {scale.dtype}")
+    if not weight.is_contiguous() or weight.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"the streaming dequant kernel takes a contiguous e4m3 weight, not {weight.dtype}")
+    flat = weight.view(layout.rows, layout.cols)
+    out = torch.empty((layout.rows, layout.cols), dtype=out_dtype, device=weight.device)
+    grid = (layout.rows, triton.cdiv(layout.cols, STREAM_DEQUANT_BLOCK))
+    even = layout.cols % STREAM_DEQUANT_BLOCK == 0
+    if isinstance(layout, RowScale):
+        _fp8_row_scale_kernel[grid](
+            flat,
+            scale,
+            out,
+            layout.rows_per_scale,
+            layout.cols,
+            BLOCK_C=STREAM_DEQUANT_BLOCK,
+            EVEN=even,
+        )
+    else:
+        _fp8_block_scale_kernel[grid](
+            flat,
+            scale,
+            out,
+            layout.rows_per_expert,
+            layout.row_blocks,
+            layout.col_blocks,
+            layout.block_h,
+            layout.block_w,
+            layout.cols,
+            BLOCK_C=STREAM_DEQUANT_BLOCK,
+            EVEN=even,
+        )
+    return out.view(weight.shape)
+
+
+def warm_stream_dequant(device: torch.device | str) -> None:
+    """Launch both streaming kernels, once at an even and once at a masked column count, as a kernel's first launch
+    compiles it. Called before a load's pipeline rather than from inside it, so no launch in the load compiles."""
+    rows, cols = 2, STREAM_DEQUANT_BLOCK
+    for width in (cols, cols - 8):
+        data = torch.zeros((rows, width), dtype=torch.float8_e4m3fn, device=device)
+        dequantize_stream_triton(
+            data, torch.ones((1,), dtype=torch.float32, device=device), RowScale(rows, width, rows)
+        )
+        dequantize_stream_triton(
+            data,
+            torch.ones((1,), dtype=torch.float32, device=device),
+            BlockScale(rows, width, rows, 1, 1, rows, width),
+        )

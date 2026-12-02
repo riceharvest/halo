@@ -19,40 +19,55 @@ Mistral Small 4 ships as FP8-E4M3, and Halo could only train it after converting
 disk, which took 19 minutes and about 450 GiB of free space. This branch dequantizes each weight while it
 reads it from the shards and writes nothing to disk.
 
-The dequantization and a one-deep pinned-memory prefetcher live in
-`halo/model_loading/lazy_safetensors/fp8_streaming.py`. `materialization.py` runs the pinned read, the
-asynchronous host-to-device copy and the device-side dequantization as a pipeline, and `parallel/lazy_plan.py`
-admits an FP8 checkpoint to the lazy path and slices a per-expert scale for the experts an expert-parallel rank
-owns. `MISTRAL4.lazy_decodes_fp8` in `halo/models/moe/family_specs.py` enables the path for the family,
-`HALO_STREAMING_FP8_LOAD=0` disables it, and other families reach it with `HALO_STREAMING_FP8_LOAD=1`. Every
-weight it produces is bit-identical to the offline conversion, so a run trains the same rows with the same
-token IDs as the base commit.
+The dequantization and the pinned host ring feeding it live in
+`halo/model_loading/lazy_safetensors/fp8_streaming.py`. A plan's weight and its scale are read straight off their
+shards into one ring slot. Both byte ranges come from the shard headers, so a tensor costs one host copy where a
+pageable read and a copy into the ring cost two. Slots grow to the largest tensor staged in each and are then
+reused, so the host footprint follows the ring and not the checkpoint's size. Several reader threads keep plans in
+flight, in an order taken from each shard's own header, which keeps the reads sequential. The expert slice is taken
+on the host before anything is copied.
 
-The dequantization multiplies the fp32 widening in place instead of allocating a second buffer the size of
-every weight, and the loader keeps one widening buffer, sized to the widest weight of the load, and reuses it
-for every tensor: a fresh buffer that size sits above glibc's mmap threshold, so its pages come back from the
+`materialization.py` splits the move over two device streams: one copies a plan's raw checkpoint bytes and its scale
+host to device, and the other waits on that copy and dequantizes, so one tensor's dequantization overlaps the next
+one's transfer. `parallel/lazy_plan.py` admits an FP8 checkpoint to the lazy path and slices a per-expert scale for
+the experts an expert-parallel rank owns.
+
+The dequantization of a CUDA bf16 result runs as one fused Triton kernel,
+`dequantize_stream_triton` in `halo/kernels/lowp/dequant_triton.py`. It reads each FP8 byte and the fp32 scale it
+belongs to and writes the bf16 weight, 3 bytes per element, where the eager chain widens to fp32, scales in place
+and narrows at 19. `fused_dequant_layout` decides which of the two kernels covers a scale layout, and a plan it
+reports as out of reach takes the eager path and logs why once. Both kernels take the weight's width and its
+row-group sizes as runtime arguments, so a checkpoint of many widths compiles each of them once. The load warms
+both before its pipeline starts.
+
+On the host the dequantization multiplies the fp32 widening in place instead of allocating a second buffer the
+size of every weight. The loader also keeps one widening buffer, sized to the widest weight of the load, and reuses
+it for every tensor: a fresh buffer that size sits above glibc's mmap threshold, so its pages come back from the
 kernel on every weight. Both are element-wise identical to the out-of-place product, so the rounding does not move.
+
+`MISTRAL4.lazy_decodes_fp8` in `halo/models/moe/family_specs.py` enables the path for the family,
+`HALO_STREAMING_FP8_LOAD=0` disables it, and other families reach it with `HALO_STREAMING_FP8_LOAD=1`. Every
+weight it produces is bit-identical to the offline conversion, so a run trains the same rows with the same token
+IDs as the base commit.
 
 The same branch lowers `_BLOCK_SLOTS` in `halo/kernels/moe_route_sort.py` from 1024 to 256, so a tile covers 256
 slots and stays warp-aligned. Nothing here times that change.
 
 ## Result
 
-Measured on a CPU-only host with a synthetic checkpoint shaped like Mistral Small 4, seed 42, three repeats.
-The base side converts to BF16 on disk and then loads the BF16 shards; the changed side streams from the FP8
-shards.
+Measured on a CPU-only host with a synthetic checkpoint shaped like Mistral Small 4, seed 42, three repeats. The
+base side converts to BF16 on disk and then loads the BF16 shards; the changed side streams from the FP8 shards.
 
-- Static per-tensor FP8, 109M parameters: 0.225 GiB/s of BF16 weights against 0.240 GiB/s, 1.07 times the
-  throughput. The base side writes 208 MiB of converted shards and the changed side writes none.
-- Block-scaled FP8 with 128x128 blocks, 14.7M parameters: 0.254 GiB/s against 0.406 GiB/s, 1.60 times.
+- Static per-tensor FP8, 109M parameters: 0.212 GiB/s of BF16 weights against 0.387 GiB/s, 1.83 times the
+  throughput. The host-to-device bytes fall from 218112000 to 109060640, 50.0 percent fewer.
+- Block-scaled FP8 with 128x128 blocks, 14.7M parameters: 0.265 GiB/s against 0.426 GiB/s, 1.61 times. The
+  host-to-device bytes fall from 29368320 to 14691840, 49.97 percent fewer.
 
 On both, SHA-256 of all 20 parameters matches between the two sides on every repeat.
 
-These numbers predate the in-place and reused-buffer dequantization described above, which only raises the
-changed side and leaves the base side untouched; they were not measured again because the host they came from
-was shared with other work at the time. Every field is therefore a floor on the changed side, never a ceiling.
-
-There is no GPU number yet, and `run.hardware` in the manifest is empty for that reason.
+On a GPU host the same command times the pinned prefetcher against the same load with the prefetch off, and reports
+it as `diagnostics.<mode>.prefetch`. Without a CUDA device it says why it skipped. There is no GPU number yet, and
+`run.hardware` in the manifest is empty for that reason.
 
 ## How to reproduce
 
@@ -60,32 +75,34 @@ There is no GPU number yet, and `run.hardware` in the manifest is empty for that
 python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --json_out /tmp/opt_mistral_bench.json
 ```
 
-One command reports both points: it prints JSON whose `baseline`, `value`, `points`, `repeats`, `seed` and
-`conditions` are the fields of section 3 of the manifest, and whose `diagnostics` hold the per-mode timings and
-the digest it compared. The command downloads nothing, needs no dataset, writes only its JSON outside the
-repository tree and removes its temporary checkpoint. On the host measured here it finished in a few seconds.
-On a GPU host it also times the pinned prefetcher against the same load with the prefetch off, and reports
-that as `diagnostics.<mode>.prefetch`; without a CUDA device it says why it skipped and still reports both
-points.
+One command reports both points. It prints JSON whose `baseline`, `value`, `points`, `repeats`, `seed` and
+`conditions` are the fields of section 3 of the manifest, and whose `diagnostics` hold the per-mode timings, the
+wire bytes, the prefetcher comparison and the digest it compared. The command downloads nothing and needs no
+dataset. It writes only its JSON outside the repository tree, and removes its temporary checkpoint. On the host
+measured here it finished in a few seconds.
 
 ## What it builds on
 
-Nothing. The FP8 scale layouts follow Mistral's released checkpoint and the conversion rules Halo's
+Nothing: no code from another project is reused. `whitecircle/halo` issue #282 reports that Halo cannot train an
+FP8 checkpoint without converting it first, and it is open, so this branch answers it with no published
+implementation to build on. The FP8 scale layouts follow Mistral's released checkpoint and the rules
 `halo/checkpoint/tools/fp8_dequant.py` already had.
 
 ## Limits
 
 - The reported runs use a synthetic 109M-parameter checkpoint, so they say nothing about how the real shards
   load from a disk.
-- The host that measured these has no GPU. `AsyncPinnedPrefetcher`, the pinned host staging and the overlap on a
-  copy stream are exercised only by reading the code, since no run on this host reached them.
-- `run.command` names a script this branch adds, so it does not exist on the base commit and it cannot be run
-  there at all. The script measures both sides itself in one process: its base side is the offline conversion
-  and the BF16 load, which the base commit also has, and it refuses to report unless the digests match.
+- The host that measured these has no GPU. The pinned ring, its slot reuse, the straight read into a slot, the
+  shard read order and the prefetcher are covered by CPU tests. The two fused kernels are checked bit for bit
+  against the eager path under Triton's interpreter, which narrows a store by truncation where a device rounds, so
+  no device run has produced these weights yet. A CUDA load's streams and asynchronous copies are read from the
+  code only.
+- `run.command` names a script this branch adds, and the script runs on the base commit too, where it reports the
+  base side and says the streaming side is absent there.
 - The route-sort tile change is untimed.
 - The path handles FP8-E4M3 weights that carry `<name>_scale_inv`: a per-tensor scalar, a per-expert 1-D scale on
-  a 3-D expert bank, or a 2-D and 3-D block grid. An FP8 checkpoint that matches none of those is refused with
-  an error, and other dtypes keep the old path.
+  a 3-D expert bank, or a 2-D and 3-D block grid. A checkpoint that matches none of those is refused with an
+  error, and other dtypes keep the old path.
 
 ## Acknowledgment
 

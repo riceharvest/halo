@@ -472,6 +472,19 @@ family's fp32 pins name it (GLM-5 Next's `e_score_correction_bias`), which then 
 loads it. Configured parameter masters are read and fused at FP32 instead
 ([Load precision](../models/README.md#load-precision)).
 
+A family whose spec sets `lazy_decodes_fp8` (Mistral Small 4) streams an FP8-E4M3 checkpoint through on-the-fly
+dequantization, so no BF16 copy is written to disk first. A plan's weight and its scale are read once, straight off
+their shards into one pinned ring slot. Both byte ranges come from the shard headers, so a tensor costs one host copy:
+the pageable read and the second copy into the ring are gone. Reader threads keep several plans in flight, in an order
+taken from each shard's header, which keeps the reads sequential. Two device streams split the rest. One copies a
+plan's raw bytes and its scale host to device. The other waits on that copy and dequantizes, so one tensor's
+dequantization overlaps the next one's transfer. A CUDA bf16 result the fused kernel takes comes back in one pass
+of 3 bytes per element, where the eager chain widens to fp32, scales in place and narrows at 19.
+`fused_dequant_layout` in `halo/model_loading/lazy_safetensors/fp8_streaming.py` is the rule; a plan it reports as out
+of reach takes the eager path and logs why once. The knobs are `HALO_STREAMING_FP8_LOAD`,
+`HALO_STREAMING_FP8_ASYNC_H2D`, `HALO_STREAMING_FP8_STAGE_SLOTS` and `HALO_STREAMING_FP8_READ_THREADS`
+([Environment variables](../reference/configuration-reference.md#environment-variables)).
+
 A per-expert checkpoint (a per-expert hub, or `unfuse_moe_experts.py` output) is read local-only and
 fused per rank. Under `text_only_model` every key of the multimodal checkpoint drops its
 `language_model.` segment, a per-expert one included, which is how the fuser finds the text-only

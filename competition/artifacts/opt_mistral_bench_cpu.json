@@ -1,0 +1,104 @@
+{
+  "metric": "effective BF16 weight load throughput (GiB/s) from FP8 checkpoint with zero offline conversion",
+  "unit": "GiB/s",
+  "points": [
+    {
+      "label": "static FP8 (per-tensor scalar + per-expert 1-D scales)",
+      "baseline": 0.212,
+      "value": 0.387
+    },
+    {
+      "label": "block-scaled FP8 (weight_scale_inv grid)",
+      "baseline": 0.265,
+      "value": 0.426
+    }
+  ],
+  "repeats": 3,
+  "seed": 42,
+  "conditions": "synthetic Mistral-Small-4-shaped FP8 checkpoint on cpu; each point measures the offline FP8 -> BF16 conversion + BF16 load and the streaming load in the same process, and asserts SHA-256 bit-identity of every loaded tensor between them",
+  "diagnostics": {
+    "static": {
+      "mode": "static",
+      "device": "cpu",
+      "dequant_device": "cpu",
+      "ep_ranks": 1,
+      "total_params": 109056000,
+      "bf16_gib": 0.2031,
+      "fp8_checkpoint_mib": 104.01,
+      "baseline_extra_disk_mib": 208.01,
+      "streaming_extra_disk_mib": 0.0,
+      "baseline_median_s": 0.9596,
+      "baseline_convert_median_s": 0.9584,
+      "baseline_load_median_s": 0.0012,
+      "baseline_gib_per_s": 0.212,
+      "baseline_rep_s": [
+        0.9596,
+        0.9788,
+        0.9435
+      ],
+      "streaming_available": true,
+      "h2d_wire_bytes_baseline_bf16": 218112000,
+      "streaming_median_s": 0.5247,
+      "streaming_rep_s": [
+        0.548,
+        0.5247,
+        0.5125
+      ],
+      "streaming_gib_per_s": 0.387,
+      "speedup": 1.829,
+      "h2d_wire_bytes_streaming": 109060640,
+      "wire_bytes_source": "plan_arithmetic",
+      "wire_saving_pct": 50.0,
+      "staging_bytes": 0,
+      "dequant_bytes": 218103808,
+      "fp8_streamed": 16,
+      "tensors_verified": 20,
+      "sha256_bit_identical": true,
+      "combined_sha256": "6f27d90e11a447d2f0ca4df2aecbf7cd2acf7312f0d2f48c9480bae319d8209f",
+      "prefetch": "prefetch: skipped, no CUDA device (AsyncPinnedPrefetcher pins host memory for H2D overlap)"
+    },
+    "block": {
+      "mode": "block",
+      "device": "cpu",
+      "dequant_device": "cpu",
+      "ep_ranks": 1,
+      "total_params": 14684160,
+      "bf16_gib": 0.0274,
+      "fp8_checkpoint_mib": 14.02,
+      "baseline_extra_disk_mib": 28.01,
+      "streaming_extra_disk_mib": 0.0,
+      "baseline_median_s": 0.1032,
+      "baseline_convert_median_s": 0.102,
+      "baseline_load_median_s": 0.0012,
+      "baseline_gib_per_s": 0.265,
+      "baseline_rep_s": [
+        0.1111,
+        0.1032,
+        0.0997
+      ],
+      "streaming_available": true,
+      "h2d_wire_bytes_baseline_bf16": 29368320,
+      "streaming_median_s": 0.0642,
+      "streaming_rep_s": [
+        0.0627,
+        0.0642,
+        0.0652
+      ],
+      "streaming_gib_per_s": 0.426,
+      "speedup": 1.606,
+      "h2d_wire_bytes_streaming": 14691840,
+      "wire_bytes_source": "plan_arithmetic",
+      "wire_saving_pct": 49.97,
+      "staging_bytes": 0,
+      "dequant_bytes": 29360128,
+      "fp8_streamed": 16,
+      "tensors_verified": 20,
+      "sha256_bit_identical": true,
+      "combined_sha256": "5db5c71f5f0397d909c9be6e16c09086b5dce794717c4afc4564ac40bea69584",
+      "prefetch": "prefetch: skipped, no CUDA device (AsyncPinnedPrefetcher pins host memory for H2D overlap)"
+    }
+  },
+  "skipped": [],
+  "baseline": 0.212,
+  "value": 0.387
+}
