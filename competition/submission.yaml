@@ -66,8 +66,8 @@ base_commit: "3a2f14edf675a35eb8330a781918df6909521524"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/opt_meta_bench.py --max-length 32768 --batch-size 1"       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/training/sft.py examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml --use_liger_kernel=true --packing=true --max_length=16384 --per_device_train_batch_size=1 --gradient_accumulation_steps=1 --max_steps=8 --warmup_steps=0 --seed=1234 --save_strategy=no --report_to=none --enable_efficiency_metrics=true --output_dir=/tmp/opt-meta-repro"       # ONE command that reproduces your result
+  config: "examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "B200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
@@ -172,7 +172,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "run.command measures both arms at 1k..32k, so a rerun also prints the 1k, 2k and 4k points that this manifest does not hold: only the three recorded points are in result.points."
+notes: "run.command measures the 30B checkpoint itself, at one packed 16384-token row, batch 1, for eight steps; the numbers in result.points come from scripts/benchmarks/opt_meta_bench.py on a scaled 16-layer Muse Glimmer in the release layout, a file base_commit does not carry, so a rerun of run.command prints the 30B's own step time and peak memory and not the table's."
 limitations: "Measured on B200 at batch 1 only; Muse Spark has no measured point. The largest-batch points and the 1k, 2k and 4k points of sft-step-time are missing from result.points. The adaptive checkpointing plan and the 256-slot route-sort tile are in the branch but this benchmark builds its own model with full checkpointing and runs no MoE routing, so it measures the fused loss alone and claims no adaptive-GC or tile number. The 256-slot tile is not gated on the architecture, and Hopper is untested. The fused arm needs CUDA: on CPU the unfused loss stays. The win scales with vocabulary and sequence length. The benchmark model is a scaled Muse Glimmer in the release layout, not the 30B checkpoint."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

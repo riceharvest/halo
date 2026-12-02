@@ -44,13 +44,27 @@ is 1.53e-05, Liger recomputing the same logits in chunks.
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/opt_meta_bench.py --max-length 32768 --batch-size 1
+python scripts/training/sft.py examples/sft/muse_glimmer/muse-glimmer-30b-ultrachat-lora.yaml \
+  --use_liger_kernel=true --packing=true --max_length=16384 \
+  --per_device_train_batch_size=1 --gradient_accumulation_steps=1 \
+  --max_steps=8 --warmup_steps=0 --seed=1234 --save_strategy=no --report_to=none \
+  --enable_efficiency_metrics=true --output_dir=/tmp/opt-meta-repro
 ```
 
-One B200, a CUDA build of PyTorch and Triton, about 120 GB of free device memory at the 32k baseline point. The
-command measures both arms at 1k, 2k, 4k, 8k, 16k and 32k in turn and prints the step time, the peak allocated
-and reserved memory, and the loss delta at each point. `run.minutes` is null: the full sweep was not timed on the
-judging host.
+One B200, one process, the public `meta-models/Muse-Glimmer-30B` checkpoint under the LoRA recipe this branch ships
+at `base_commit`. Every override is a key that recipe or its config class already declares, so the same line runs on
+`base_commit` and on this branch. Both sides print the trainer's per-step `step_time_seconds` and
+`peak_allocated_gb` from `EfficiencyCallback`, at a packed 16384-token row, batch 1, for eight steps. What moves
+between the two sides is the loss path, not the command. On `base_commit` the Muse family spec installs only the
+scoped Liger cross-entropy, so the `[B*S, vocab]` plane is materialized on every step. On this branch the same
+`--use_liger_kernel=true` resolves to the fused loss, which never builds it. `--packing=true` is what fixes the row
+shape: an unpacked chat batch pads to its longest row, so `--max_length` alone would only cap the length.
+
+The table above comes from `scripts/benchmarks/opt_meta_bench.py` (`--sweep-all` for all twelve points), which builds
+a scaled Muse Glimmer in the release layout. `base_commit` does not carry that file, so it is not `run.command`: the
+judges' rerun on the base commit would stop before it measured anything. The peaks are the scaled model's, and the
+fused arm needs a checkout that has the change. A rerun of `run.command` therefore prints the 30B checkpoint's own
+numbers, not the table's. `run.minutes` is null: no timed run of `run.command` on the judging host.
 
 ## What it builds on
 
@@ -60,9 +74,9 @@ reused work from another submission.
 
 ## Limits
 
-- This manifest holds batch-1 points at 8k, 16k and 32k only. `run.command` also prints 1k, 2k and 4k, and the
-  largest-batch points are missing entirely, where `sft-step-time` asks for 1k, 2k, 4k, 8k, 16k and 32k at batch
-  1 and at the largest batch that fits.
+- This manifest holds batch-1 points at 8k, 16k and 32k, measured on the scaled model. `run.command` reruns one of
+  them, 16k, on the 30B checkpoint, and the largest-batch shapes are missing entirely, where `sft-step-time` asks
+  for 1k, 2k, 4k, 8k, 16k and 32k at batch 1 and at the largest batch that fits.
 - Measured on B200 only, at batch 1, in bf16. Muse Spark has no measured point; it gets the same fused path but
   the saving there is the logits plane of an 816B-parameter MoE, which we did not run.
 - The adaptive checkpointing plan and the 256-slot route-sort tile are part of the branch but are not in these
