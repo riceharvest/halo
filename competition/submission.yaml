@@ -37,16 +37,16 @@ title: "Fused softcap cross-entropy for Muse Glimmer & Muse Spark, SM100 256-slo
 description: >
   Muse Glimmer (30B, 202k vocab) and Muse Spark (822B MoE) both apply final_logit_softcapping=20.0
   before the cross-entropy loss, which forced Halo to materialize the full [B*S, V] logits plane
-  (~161 MiB per 1k tokens for Glimmer, scaling to ~5 GiB at 32k). The Liger fused linear
-  cross-entropy kernel already supports final_logit_softcapping (used internally for chunked
-  scoring), but the fused-loss forward refused models with softcap. We removed the refusal,
-  updated the fused loss to pass softcap through Liger's kernel and slice the head weight
-  for vocabulary cuts, and added causal_lm + flce_default to both Muse family specs so training
-  defaults to the fused path. Additionally, we reduced the moe_route_sort block slots from 1024
-  to 256, filling all 148 SMs on Blackwell (B200/B300) and cutting per-block bitonic sort register
-  pressure by 4x. Finally, Halo's per-layer greedy adaptive gradient checkpointing reaches the
-  trainer: after one fully checkpointed measuring step it leaves the cheapest-bytes-per-layer
-  un-checkpointed while the predicted peak fits the memory budget, instead of recomputing every layer.
+  (394.6 MiB per 1k tokens in bf16 — 12.33 GiB at 32k for logits alone, and ~81 GiB total peak
+  with fp32 softmax + grad_logits). The Liger fused linear cross-entropy kernel already supports
+  final_logit_softcapping (used internally for chunked scoring), but the fused-loss forward refused
+  models with softcap. We removed the refusal, updated the fused loss to pass softcap through
+  Liger's kernel and slice the head weight for vocabulary cuts, and added causal_lm + flce_default
+  to both Muse family specs so training defaults to the fused path. Additionally, we reduced the
+  moe_route_sort block slots from 1024 to 256 (filling all 148 SMs on Blackwell and cutting
+  per-block bitonic sort register pressure by 4x), added a saved-tensor guard in _GroupedMMFunction
+  so frozen LoRA MoE experts do not pin permuted activations for wgrad, and wired per-layer greedy
+  adaptive gradient checkpointing into the trainer.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
