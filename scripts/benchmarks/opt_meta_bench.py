@@ -98,11 +98,12 @@ def build_model(fused: bool) -> MuseGlimmerForConditionalGeneration:
         vision_config=VISION_CONFIG,
         **WRAPPER_CONFIG,
     )
-    config.text_config._attn_implementation = "eager"
+    config.text_config._attn_implementation = "sdpa"
 
     torch.manual_seed(42)
     model = MuseGlimmerForConditionalGeneration(config)
     model = model.to("cuda", dtype=torch.bfloat16)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()
     if fused:
         spec = next(s for s in LIGER_FAMILY_SPECS if "muse_glimmer" in s.model_types)
