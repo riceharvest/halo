@@ -79,6 +79,8 @@ def load_planned_weights(
         keep_fp32=masters,
         run=guard.run,
         label=label,
+        fp8_block_size=base.fp8_block_size,
+        streaming_fp8=True if base.native_fp8 else None,
     )
     guard.reject()
     return bool(fused_keys) or any(plan.action is WeightAction.EXPERT_SHARD for plan in plans)

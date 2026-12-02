@@ -21,6 +21,15 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
 from halo.model_loading.lazy_safetensors.conversion import FanIn
+from halo.model_loading.lazy_safetensors.fp8_streaming import (
+    FP8_SCALE_SUFFIX,
+    AsyncPinnedPrefetcher,
+    async_h2d_enabled,
+    dequantize_fp8_tensor,
+    is_fp8_tensor,
+    slice_scale_for_expert_shard,
+    streaming_fp8_enabled,
+)
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
@@ -127,12 +136,28 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
 
 class SafetensorsWeightLoader:
     """Materializes weight plans from a checkpoint whose index is ``weight_map``. Plan-named shards open before any
-    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use."""
+    read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use.
 
-    def __init__(self, model_path: str, weight_map: dict[str, str], device: str = "cpu"):
+    When ``streaming_fp8`` is active (default-on unless ``HALO_STREAMING_FP8_LOAD=0``) and an FP8 weight tensor has a
+    co-located ``<disk_key>_scale_inv`` in ``weight_map``, the tensor is dequantized on the fly (static scalar,
+    per-expert 1-D, or block-scaled 2-D/3-D) without an offline FP8 -> BF16 conversion pass. On CUDA devices, reads
+    overlap with non-blocking pinned-memory H2D transfers and GPU-side dequantization.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        weight_map: dict[str, str],
+        device: str = "cpu",
+        *,
+        fp8_block_size: tuple[int, int] | None = None,
+        streaming_fp8: bool | None = None,
+    ):
         self._model_path = model_path
         self._weight_map = weight_map
         self._device = device
+        self._fp8_block_size = fp8_block_size
+        self._streaming_fp8 = streaming_fp8_enabled(default=True) if streaming_fp8 is None else streaming_fp8
         self._handles: dict = {}
 
     def load_into_model(
@@ -147,33 +172,158 @@ class SafetensorsWeightLoader:
         the family pins it."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
+        use_async_cuda = (
+            torch.cuda.is_available()
+            and str(self._device).startswith("cuda")
+            and async_h2d_enabled()
+            and len(live) > 1
+        )
+        if use_async_cuda:
+            self._load_into_model_async_cuda(model, live, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned)
+            return
+
         try:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
             expert_sharded = 0
+            fp8_dequantized = 0
             for plan in live:
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                 tensor = materialize_weight_plan(plan, self._read)
-                sharded = plan.action == WeightAction.EXPERT_SHARD
-                verify_loaded_shape(
-                    model,
-                    plan.model_key,
-                    f"checkpoint key(s) {plan.disk_keys}",
-                    tensor,
-                    shard_dim=plan.shard_dim if sharded else None,
-                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
+                scale = self._maybe_read_scale(plan, tensor)
+                did_dequant = self._finalize_and_assign(
+                    model, plan, tensor, scale, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned
                 )
-                if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
-                    reject_fp8_tensor(plan.model_key, tensor, dtype)
-                    if dtype is not None:
-                        tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
-                elif tensor.is_floating_point() and plan.model_key in pinned:
-                    tensor = tensor.to(torch.float32)
-                assign_tensor_to_model(model, plan.model_key, tensor)
-                expert_sharded += sharded
-            logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
+                expert_sharded += plan.action == WeightAction.EXPERT_SHARD
+                fp8_dequantized += did_dequant
+            fp8_note = f", {fp8_dequantized} streamed from FP8" if fp8_dequantized else ""
+            logger.info(
+                f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded{fp8_note}) to device={self._device}"
+            )
         finally:
             self._handles.clear()
+
+    def _load_into_model_async_cuda(
+        self,
+        model: nn.Module,
+        live: list[WeightPlan],
+        *,
+        dtype: torch.dtype | None,
+        keep_fp32: frozenset[str],
+        pinned: frozenset[str],
+    ) -> None:
+        """Overlap CPU safetensors reads (pinned) with async H2D copy and GPU FP8 -> BF16 dequantization."""
+        cpu_handles: dict = {}
+
+        def _cpu_handle(shard_file: str):
+            handle = cpu_handles.get(shard_file)
+            if handle is None:
+                handle = cpu_handles[shard_file] = safe_open(
+                    os.path.join(self._model_path, shard_file), framework="pt", device="cpu"
+                )
+            return handle
+
+        def _read_cpu(disk_key: str, plan: WeightPlan) -> torch.Tensor:
+            return self._read_with_handle(disk_key, plan, _cpu_handle)
+
+        def _fetch_plan(plan: WeightPlan) -> tuple[torch.Tensor, torch.Tensor | None]:
+            tensor = materialize_weight_plan(plan, _read_cpu)
+            scale = self._maybe_read_scale(plan, tensor, handle_fn=_cpu_handle)
+            return tensor, scale
+
+        # Validate all primary shards exist before spawning the prefetch thread.
+        for shard_file in sorted({plan.shard_file for plan in live}):
+            _cpu_handle(shard_file)
+
+        copy_stream = torch.cuda.Stream(device=self._device)
+        expert_sharded = 0
+        fp8_dequantized = 0
+        try:
+            with AsyncPinnedPrefetcher(pin_memory=True) as prefetcher:
+                future = prefetcher.submit(partial(_fetch_plan, live[0]))
+                for idx, plan in enumerate(live):
+                    tensor_cpu, scale_cpu = future.result()
+                    if idx + 1 < len(live):
+                        future = prefetcher.submit(partial(_fetch_plan, live[idx + 1]))
+                    with torch.cuda.stream(copy_stream):
+                        tensor = tensor_cpu.to(self._device, non_blocking=True)
+                        scale = scale_cpu.to(self._device, non_blocking=True) if scale_cpu is not None else None
+                        did_dequant = self._finalize_and_assign(
+                            model, plan, tensor, scale, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned
+                        )
+                    expert_sharded += plan.action == WeightAction.EXPERT_SHARD
+                    fp8_dequantized += did_dequant
+            torch.cuda.current_stream(self._device).wait_stream(copy_stream)
+            fp8_note = f", {fp8_dequantized} streamed from FP8" if fp8_dequantized else ""
+            logger.info(
+                f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded{fp8_note}) "
+                f"to device={self._device} (async pinned H2D)"
+            )
+        finally:
+            cpu_handles.clear()
+
+    def _finalize_and_assign(
+        self,
+        model: nn.Module,
+        plan: WeightPlan,
+        tensor: torch.Tensor,
+        scale: torch.Tensor | None,
+        *,
+        dtype: torch.dtype | None,
+        keep_fp32: frozenset[str],
+        pinned: frozenset[str],
+    ) -> bool:
+        sharded = plan.action == WeightAction.EXPERT_SHARD
+        verify_loaded_shape(
+            model,
+            plan.model_key,
+            f"checkpoint key(s) {plan.disk_keys}",
+            tensor,
+            shard_dim=plan.shard_dim if sharded else None,
+            shard_len=plan.shard_end - plan.shard_start if sharded else None,
+        )
+        dequantized = False
+        target = _target_tensor(model, plan.model_key)
+        is_param = isinstance(target, nn.Parameter)
+        if scale is not None and is_fp8_tensor(tensor):
+            if plan.model_key in keep_fp32 or (not is_param and plan.model_key in pinned):
+                out_dtype = torch.float32
+            else:
+                out_dtype = dtype or torch.bfloat16
+            tensor = dequantize_fp8_tensor(
+                tensor, scale, block_size=self._fp8_block_size, name=plan.model_key, out_dtype=out_dtype
+            )
+            dequantized = True
+        elif tensor.is_floating_point() and is_param:
+            reject_fp8_tensor(plan.model_key, tensor, dtype)
+            if dtype is not None:
+                tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
+        elif tensor.is_floating_point() and plan.model_key in pinned:
+            tensor = tensor.to(torch.float32)
+        assign_tensor_to_model(model, plan.model_key, tensor)
+        return dequantized
+
+    def _maybe_read_scale(
+        self, plan: WeightPlan, tensor: torch.Tensor, *, handle_fn: Callable[[str], object] | None = None
+    ) -> torch.Tensor | None:
+        if not self._streaming_fp8 or not is_fp8_tensor(tensor):
+            return None
+        scale_key = f"{plan.disk_key}{FP8_SCALE_SUFFIX}"
+        shard_file = self._weight_map.get(scale_key)
+        if shard_file is None:
+            return None
+        reader = handle_fn or self._handle
+        scale_slice = reader(shard_file).get_slice(scale_key)
+        if plan.action != WeightAction.EXPERT_SHARD:
+            return scale_slice[...]
+        return slice_scale_for_expert_shard(
+            scale_slice,
+            scale_key,
+            shard_dim=plan.shard_dim,
+            shard_start=plan.shard_start,
+            shard_end=plan.shard_end,
+            shard_total=plan.shard_total,
+        )
 
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
@@ -183,7 +333,9 @@ class SafetensorsWeightLoader:
             )
         return handle
 
-    def _read(self, disk_key: str, plan: WeightPlan) -> torch.Tensor:
+    def _read_with_handle(
+        self, disk_key: str, plan: WeightPlan, handle_fn: Callable[[str], object]
+    ) -> torch.Tensor:
         """``disk_key`` read the way ``plan`` reads its own key: whole, or this rank's expert slice."""
         shard_file = self._weight_map.get(disk_key)
         if shard_file is None:
@@ -191,7 +343,7 @@ class SafetensorsWeightLoader:
                 f"Lazy load: planned checkpoint key {disk_key!r} (for model tensor {plan.model_key!r}) "
                 f"is absent from the safetensors index at {self._model_path}."
             )
-        s = self._handle(shard_file).get_slice(disk_key)
+        s = handle_fn(shard_file).get_slice(disk_key)
         if plan.action != WeightAction.EXPERT_SHARD:
             return s[...]
 
@@ -208,6 +360,9 @@ class SafetensorsWeightLoader:
         idx = [slice(None)] * len(shape)
         idx[plan.shard_dim] = slice(plan.shard_start, plan.shard_end)
         return s[tuple(idx)]
+
+    def _read(self, disk_key: str, plan: WeightPlan) -> torch.Tensor:
+        return self._read_with_handle(disk_key, plan, self._handle)
 
 
 def materialize_empty_like(model: nn.Module, key: str, device: str, dtype: torch.dtype | None) -> None:
@@ -311,13 +466,21 @@ def stream_planned_weights(
     keep_fp32: frozenset[str],
     run: Callable[[Callable[[], object]], object],
     label: str,
+    fp8_block_size: tuple[int, int] | None = None,
+    streaming_fp8: bool | None = None,
 ) -> None:
     """A lazy load's tail: random-init what the checkpoint lacks, then stream ``plans``. Each step goes through
     ``run``, the caller's deferred-failure guard, since both raise rank-locally between its collectives."""
     # Before the stream, with the planned set final: a task head the checkpoint lacks (``score`` on a CausalLM
     # base) is nobody else's to initialize, and the trainer's meta sweep would hand it per-rank garbage.
     run(partial(init_checkpoint_absent_modules, model, planned, device, label, dtype=dtype))
-    loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
+    loader = SafetensorsWeightLoader(
+        model_path,
+        weight_map,
+        device=device,
+        fp8_block_size=fp8_block_size,
+        streaming_fp8=streaming_fp8,
+    )
     run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32))
     gc.collect()
     if torch.cuda.is_available():

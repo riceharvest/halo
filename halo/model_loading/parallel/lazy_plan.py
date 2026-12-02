@@ -18,6 +18,12 @@ from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.lazy_safetensors.conversion import FanIn
 from halo.model_loading.lazy_safetensors.conversion_selection import family_key_mapping
+from halo.model_loading.lazy_safetensors.fp8_streaming import (
+    FP8_SIDECAR_IGNORE_PATTERNS,
+    extract_fp8_quant_config,
+    parse_fp8_block_size,
+    streaming_fp8_env_override,
+)
 from halo.model_loading.lazy_safetensors.materialization import WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import MetaShellBuildError
 from halo.model_loading.parallel.frozen_experts import supports_frozen_experts
@@ -65,6 +71,23 @@ def is_native_mxfp4(config: dict) -> bool:
     return spec is not None and spec.lazy_decodes_mxfp4 and quantization.get("quant_method") == "mxfp4"
 
 
+def is_native_fp8(config: dict) -> bool:
+    """Whether a ``config.json`` describes an FP8-E4M3 release that the lazy loader streams and dequantizes on the fly.
+
+    Default-on for families whose spec sets ``lazy_decodes_fp8`` (Mistral Small 4: ``mistral4`` / ``mistral3``).
+    ``HALO_STREAMING_FP8_LOAD=1`` opts any FP8-E4M3 checkpoint in; ``HALO_STREAMING_FP8_LOAD=0`` opts all families out.
+    """
+    if extract_fp8_quant_config(config) is None:
+        return False
+    override = streaming_fp8_env_override()
+    if override is not None:
+        return override
+    spec = find_moe_family_spec(config.get("model_type"))
+    if spec is None and isinstance(config.get("text_config"), dict):
+        spec = find_moe_family_spec(config["text_config"].get("model_type"))
+    return spec is not None and spec.lazy_decodes_fp8
+
+
 class ExpertKeyLayout(Enum):
     FUSED = auto()  # 3D tensors with the expert dim: sliced directly
     PER_EXPERT = auto()  # one key per expert: this rank's read and fused
@@ -93,7 +116,7 @@ def lazy_load_blocker(model_path: str, *, frozen_quantized_experts: bool = False
     if spec is not None and not spec.supports_lazy_loading:
         return LAZY_FAMILY_UNVERIFIED
     frozen = frozen_quantized_experts and supports_frozen_experts(spec)
-    if config.get("quantization_config") and not is_native_mxfp4(config) and not frozen:
+    if config.get("quantization_config") and not is_native_mxfp4(config) and not is_native_fp8(config) and not frozen:
         return LAZY_QUANTIZED
     try:
         weight_map = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint").weight_map
@@ -258,6 +281,16 @@ class LazyLoadPlan:
     disk_to_model: dict[str, str]
     model_keys: set[str]
     dtype: torch.dtype | None
+    native_fp8: bool = False
+    fp8_block_size: tuple[int, int] | None = None
+
+
+def _strip_quantization_config(config) -> None:
+    """Drop ``quantization_config`` on ``config`` (and its ``text_config`` if composite) so the meta shell builds plain
+    bf16 modules and saved checkpoints no longer claim FP8/MXFP4."""
+    for target in (config, getattr(config, "text_config", None)):
+        if target is not None and getattr(target, "quantization_config", None) is not None:
+            del target.quantization_config
 
 
 def lazy_load_prologue(
@@ -275,13 +308,21 @@ def lazy_load_prologue(
     dtype = resolve_load_dtype(dtype, config)
     if ep_config is not None and ep_config.num_experts is None:
         ep_config.finalize_expert_assignment(require_expert_count(config))
-    native_mxfp4 = is_native_mxfp4(read_checkpoint_config(model_path, missing_ok=True) or {})
+    raw_config = read_checkpoint_config(model_path, missing_ok=True) or {}
+    native_mxfp4 = is_native_mxfp4(raw_config)
+    native_fp8 = is_native_fp8(raw_config)
+    fp8_block_size = parse_fp8_block_size(extract_fp8_quant_config(raw_config)) if native_fp8 else None
     if native_mxfp4:
         # The experts load decoded to bf16. Dropped before the shell, so transformers builds no MXFP4 quantizer
         # whatever its kernels allow, and the model's config, which every save writes, no longer claims MXFP4.
-        if getattr(config, "quantization_config", None) is not None:
-            del config.quantization_config
+        _strip_quantization_config(config)
         logger.info(f"[Rank {rank}] Native MXFP4 checkpoint: decoding its experts to bf16 while loading")
+    elif native_fp8:
+        # Streaming FP8 -> BF16 dequantization: strip quantization_config so the meta shell builds plain BF16 modules
+        # and saved checkpoints no longer claim FP8.
+        _strip_quantization_config(config)
+        scheme = f"block {fp8_block_size[0]}x{fp8_block_size[1]}" if fp8_block_size else "static per-tensor/per-expert"
+        logger.info(f"[Rank {rank}] Native FP8 checkpoint ({scheme}): streaming FP8 -> {dtype} while loading")
 
     checkpoint = resolve_checkpoint_weights(model_path).require_safetensors("checkpoint")
     weight_map, shard_files = checkpoint.weight_map, list(checkpoint.shard_files)
@@ -302,12 +343,15 @@ def lazy_load_prologue(
 
     model_keys = set(model.state_dict().keys())
     disk_to_model, conversion_fanout = family_key_mapping(model, list(weight_map.keys()), native_mxfp4=native_mxfp4)
+    ignore_unexpected = list(getattr(model, "_keys_to_ignore_on_load_unexpected", None) or ())
+    if native_fp8:
+        ignore_unexpected.extend(FP8_SIDECAR_IGNORE_PATTERNS)
     plans = WeightPlanner(ep_config).build(
         weight_map,
         disk_to_model,
         model_keys,
         fanout=conversion_fanout,
-        ignore_unexpected=getattr(model, "_keys_to_ignore_on_load_unexpected", None) or (),
+        ignore_unexpected=ignore_unexpected,
     )
     return LazyLoadPlan(
         model=model,
@@ -319,4 +363,6 @@ def lazy_load_prologue(
         disk_to_model=disk_to_model,
         model_keys=model_keys,
         dtype=dtype,
+        native_fp8=native_fp8,
+        fp8_block_size=fp8_block_size,
     )

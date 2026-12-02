@@ -118,6 +118,9 @@ class MoEFamilySpec:
     # The release stores its experts in MXFP4 (``<proj>_blocks`` / ``<proj>_scales``), which the lazy loaders decode
     # to bf16 while reading (``Mxfp4Decode``). Any other checkpoint-native quantization takes ``from_pretrained``.
     lazy_decodes_mxfp4: bool = False
+    # The release stores FP8-E4M3 weights with co-located ``<name>_scale_inv`` tensors (e.g. Mistral Small 4),
+    # which the lazy loaders dequantize on the fly while streaming from safetensors.
+    lazy_decodes_fp8: bool = False
     supports_fp32_non_ep_params: bool = True
     supports_routing_replay: bool = True
     supports_gradient_checkpointing: bool = True
@@ -364,6 +367,7 @@ MISTRAL4 = MoEFamilySpec(
     # Ministral 3 (tests/gpu/trainers/grpo/test_weight_push_exact.py --family mistral3, Ministral 3 3B). Devstral Small 2
     # is the same tower, admitted by type with no row run on it.
     synced_dense_towers=("ministral3",),
+    lazy_decodes_fp8=True,
 )
 # Muse Spark: 256 sigmoid-routed experts on a latent, no shared expert. The composite spells ``muse_spark``, the text
 # tower ``muse_spark_text``; transformers ships no text-only CausalLM for it. Neither engine client takes it
