@@ -3,7 +3,10 @@
 Baseline offline FP8 -> BF16 conversion + BF16 safetensors load vs.
 streaming on-the-fly FP8 -> BF16 load via Halo's ``SafetensorsWeightLoader``.
 
-Verifies exact SHA-256 bit-identity of every loaded parameter between both paths.
+Verifies exact SHA-256 bit-identity of every loaded parameter between both paths, and reports the wire bytes each
+path pulls for the same weights: streaming moves an FP8 weight at its stored width, one byte per parameter, where the
+BF16 baseline moves two, plus the FP8 scale sidecars at theirs. Every figure is one load's, so under ``--ep_ranks N``
+it is rank 0's expert slice and the BF16 baseline is twice the parameters that rank loads.
 
 Usage:
     # Synthetic Mistral-Small-4-shaped FP8 benchmark (CPU or CUDA, fast & self-contained):
@@ -12,8 +15,8 @@ Usage:
     # Block-scaled FP8 mode:
     python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode block --repeats 3
 
-    # Real local FP8 checkpoint directory (e.g. mistralai/Mistral-Small-4-119B-2603 snapshot):
-    python scripts/benchmarks/opt_mistral_weight_load_bench.py --checkpoint_dir /path/to/fp8-checkpoint
+    # One rank of an 8-way expert-parallel job: the bytes a single GPU moves, its share of the expert banks only:
+    python scripts/benchmarks/opt_mistral_weight_load_bench.py --repeats 3 --ep_ranks 8
 """
 
 from __future__ import annotations
@@ -21,27 +24,45 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import statistics
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
+# `python scripts/benchmarks/opt_mistral_weight_load_bench.py` puts only this folder on the import path.
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-import torch
-import torch.nn as nn
-from safetensors.torch import save_file
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+from safetensors import safe_open  # noqa: E402
+from safetensors.torch import save_file  # noqa: E402
 
-from halo.checkpoint.reading import resolve_checkpoint_weights
-from halo.checkpoint.tools.fp8_dequant import block_fp8_rules, run_dequant_conversion, static_fp8_rules
-from halo.model_loading.lazy_safetensors.fp8_streaming import FP8_SIDECAR_IGNORE_PATTERNS, is_fp8_sidecar_key
-from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
-from halo.model_loading.parallel.lazy_plan import WeightPlanner
+from halo.checkpoint.reading import FP8_HEADER_DTYPE, header_nbytes, resolve_checkpoint_weights  # noqa: E402
+from halo.checkpoint.tools.fp8_dequant import (  # noqa: E402
+    block_fp8_rules,
+    run_dequant_conversion,
+    static_fp8_rules,
+)
+from halo.distributed.expert_parallel.config import EPConfig  # noqa: E402
+from halo.model_loading.lazy_safetensors.fp8_streaming import (  # noqa: E402
+    FP8_SCALE_SUFFIX,
+    FP8_SIDECAR_IGNORE_PATTERNS,
+    slice_scale_for_expert_shard,
+)
+from halo.model_loading.lazy_safetensors.materialization import (  # noqa: E402
+    SafetensorsWeightLoader,
+    WeightAction,
+    WeightPlan,
+)
+from halo.model_loading.parallel.lazy_plan import WeightPlanner  # noqa: E402
 
 
 def _tensor_sha256(tensor: torch.Tensor) -> str:
@@ -146,7 +167,10 @@ def _build_synthetic_fp8_checkpoint(
         total_params += hidden
 
         if block_mode:
-            for proj_name, shape in (("gate_up_proj.weight", (2 * inter, hidden)), ("down_proj.weight", (hidden, inter))):
+            for proj_name, shape in (
+                ("gate_up_proj.weight", (2 * inter, hidden)),
+                ("down_proj.weight", (hidden, inter)),
+            ):
                 q, s = _quantize_block_fp8(torch.randn(shape), block_size)
                 key = f"{prefix}.{proj_name}"
                 shard_tensors[key] = q
@@ -182,6 +206,90 @@ def _sync_device(device: str) -> None:
         torch.cuda.synchronize(device)
 
 
+def _dequant_device(device: str) -> str:
+    """Where the streaming load dequantizes: the CUDA device when the box has one and the load targets it, else the
+    CPU, which a host without a GPU reports."""
+    return "cuda" if torch.cuda.is_available() and str(device).startswith("cuda") else "cpu"
+
+
+def _ep_config(ep_ranks: int, num_experts: int) -> EPConfig | None:
+    """Rank 0's plan under ``ep_ranks`` expert-parallel ranks, or ``None`` for the whole-checkpoint plan. The split is
+    the planner's own: a rank count that does not divide the expert count is refused there."""
+    if ep_ranks == 1:
+        return None
+    config = EPConfig(
+        ep_size=ep_ranks,
+        stage_world_size=ep_ranks,
+        nvlink_domain_size=ep_ranks,
+        experts_fsdp_managed=True,
+    )
+    config.finalize_expert_assignment(num_experts)
+    return config
+
+
+def _build_plans(
+    weight_map: dict[str, str],
+    model_keys: set[str],
+    *,
+    ep_config: EPConfig | None,
+    ignore_unexpected: tuple[str, ...] = (),
+) -> list[WeightPlan]:
+    """The plans ``weight_map`` loads into ``model_keys``: the whole checkpoint at ``ep_config=None``, else one rank's
+    expert slice, with the FP8 sidecars the loader consumes itself passed over."""
+    return WeightPlanner(ep_config).build(
+        weight_map, {key: key for key in weight_map}, model_keys, ignore_unexpected=ignore_unexpected
+    )
+
+
+def _ranged_nbytes(header, plan: WeightPlan) -> int:
+    """``header``'s tensor in bytes at the width this plan reads it: whole, or its expert range on the shard dim, at
+    the item size the shard stores, off the header alone."""
+    shape = list(header.get_shape())
+    whole = header_nbytes(header)
+    if plan.action != WeightAction.EXPERT_SHARD:
+        return whole
+    shape[plan.shard_dim] = plan.shard_end - plan.shard_start
+    return math.prod(shape) * (whole // math.prod(header.get_shape()))
+
+
+def _plan_wire_bytes(model_path: str, weight_map: dict[str, str], plans: Sequence[WeightPlan]) -> int:
+    """Bytes a load of ``plans`` pulls off disk at the width the checkpoint stores them: each plan's own key over its
+    expert range, every fan-in sibling, and the ``_scale_inv`` of an FP8 weight, sliced the way the loader slices it."""
+    total = 0
+    with ExitStack() as stack:
+        handles: dict[str, object] = {}
+
+        def handle(shard_file: str):
+            reader = handles.get(shard_file)
+            if reader is None:
+                reader = handles[shard_file] = stack.enter_context(
+                    safe_open(os.path.join(model_path, shard_file), framework="pt")
+                )
+            return reader
+
+        for plan in plans:
+            for disk_key in plan.disk_keys:
+                header = handle(weight_map[disk_key]).get_slice(disk_key)
+                total += _ranged_nbytes(header, plan)
+                scale_key = f"{disk_key}{FP8_SCALE_SUFFIX}"
+                scale_file = weight_map.get(scale_key)
+                if scale_file is None or header.get_dtype() != FP8_HEADER_DTYPE:
+                    continue
+                scale_slice = handle(scale_file).get_slice(scale_key)
+                if plan.action != WeightAction.EXPERT_SHARD:
+                    total += scale_slice[...].nbytes
+                    continue
+                total += slice_scale_for_expert_shard(
+                    scale_slice,
+                    scale_key,
+                    shard_dim=plan.shard_dim,
+                    shard_start=plan.shard_start,
+                    shard_end=plan.shard_end,
+                    shard_total=plan.shard_total,
+                ).nbytes
+    return total
+
+
 def _run_baseline(
     fp8_dir: str,
     build_shell,
@@ -189,7 +297,8 @@ def _run_baseline(
     device: str,
     block_mode: bool,
     scratch_dir: str,
-) -> tuple[float, float, float, int, dict[str, str]]:
+    ep_config: EPConfig | None,
+) -> tuple[float, float, float, int, dict[str, str], dict[str, int], int]:
     bf16_dir = os.path.join(scratch_dir, "converted_bf16")
     if os.path.exists(bf16_dir):
         shutil.rmtree(bf16_dir)
@@ -204,19 +313,20 @@ def _run_baseline(
     with torch.device("meta"):
         model = build_shell()
     model_keys = set(model.state_dict().keys())
-    plans = [WeightPlan(WeightAction.REPLICATE, bf16_wmap[k], k, k) for k in sorted(model_keys)]
+    plans = _build_plans(bf16_wmap, model_keys, ep_config=ep_config)
+    wire_bytes = _plan_wire_bytes(bf16_dir, bf16_wmap, plans)
 
     _sync_device(device)
     t1 = time.perf_counter()
-    SafetensorsWeightLoader(bf16_dir, bf16_wmap, device=device, streaming_fp8=False).load_into_model(
-        model, plans, dtype=torch.bfloat16
-    )
+    loader = SafetensorsWeightLoader(bf16_dir, bf16_wmap, device=device, streaming_fp8=False)
+    loader.load_into_model(model, plans, dtype=torch.bfloat16)
     _sync_device(device)
     t_load = time.perf_counter() - t1
 
     digests = _model_digest(model)
+    stats = loader.stats.to_dict()
     shutil.rmtree(bf16_dir)
-    return t_convert + t_load, t_convert, t_load, disk_written, digests
+    return t_convert + t_load, t_convert, t_load, disk_written, digests, stats, wire_bytes
 
 
 def _run_streaming(
@@ -225,26 +335,22 @@ def _run_streaming(
     *,
     device: str,
     block_size: tuple[int, int] | None,
-) -> tuple[float, dict[str, str]]:
+    ep_config: EPConfig | None,
+) -> tuple[float, dict[str, str], dict[str, int], int]:
     fp8_wmap = resolve_checkpoint_weights(fp8_dir).weight_map
     with torch.device("meta"):
         model = build_shell()
     model_keys = set(model.state_dict().keys())
-    plans = WeightPlanner(None).build(
-        fp8_wmap,
-        {k: k for k in fp8_wmap},
-        model_keys,
-        ignore_unexpected=FP8_SIDECAR_IGNORE_PATTERNS,
-    )
+    plans = _build_plans(fp8_wmap, model_keys, ep_config=ep_config, ignore_unexpected=FP8_SIDECAR_IGNORE_PATTERNS)
+    wire_bytes = _plan_wire_bytes(fp8_dir, fp8_wmap, plans)
 
+    loader = SafetensorsWeightLoader(fp8_dir, fp8_wmap, device=device, fp8_block_size=block_size, streaming_fp8=True)
     _sync_device(device)
     t0 = time.perf_counter()
-    SafetensorsWeightLoader(
-        fp8_dir, fp8_wmap, device=device, fp8_block_size=block_size, streaming_fp8=True
-    ).load_into_model(model, plans, dtype=torch.bfloat16)
+    loader.load_into_model(model, plans, dtype=torch.bfloat16)
     _sync_device(device)
     elapsed = time.perf_counter() - t0
-    return elapsed, _model_digest(model)
+    return elapsed, _model_digest(model), loader.stats.to_dict(), wire_bytes
 
 
 def parse_args() -> argparse.Namespace:
@@ -258,6 +364,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--repeats", type=int, default=3, help="Measured repeats per side")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--ep_ranks",
+        type=int,
+        default=1,
+        help="Plan as this many expert-parallel ranks and load rank 0, so the figures are what one GPU moves",
+    )
     p.add_argument("--json_out", default=None, help="Optional path to write JSON benchmark summary")
     return p.parse_args()
 
@@ -266,6 +378,16 @@ def main() -> None:
     args = parse_args()
     block_mode = args.mode == "block"
     block_size = (args.block_size, args.block_size) if block_mode else None
+    if args.ep_ranks < 1:
+        raise SystemExit(f"--ep_ranks must be at least 1, got {args.ep_ranks}.")
+    if block_mode and args.ep_ranks > 1:
+        raise SystemExit(
+            f"--ep_ranks {args.ep_ranks} shards the fused 3-D expert banks, and --mode block's synthetic layer holds "
+            f"none: its MLP weights are dense. Run --mode static, or --ep_ranks 1."
+        )
+    ep_config = _ep_config(args.ep_ranks, args.experts)
+    experts_per_rank = args.experts // args.ep_ranks
+    dequant_device = _dequant_device(args.device)
 
     with tempfile.TemporaryDirectory(prefix="opt_mistral_bench_") as tmpdir:
         fp8_dir = os.path.join(tmpdir, "fp8_checkpoint")
@@ -284,7 +406,7 @@ def main() -> None:
 
         def build_shell():
             return _SyntheticMistralModel(
-                args.layers, args.hidden, args.inter, args.experts, block_mode=block_mode
+                args.layers, args.hidden, args.inter, experts_per_rank, block_mode=block_mode
             )
 
         baseline_totals, baseline_converts, baseline_loads = [], [], []
@@ -292,18 +414,39 @@ def main() -> None:
         baseline_disk_written = 0
         baseline_digests = None
         streaming_digests = None
+        baseline_stats = None
+        streaming_stats = None
+        wire_bytes_streaming = 0
+        wire_bytes_baseline = 0
 
         for rep in range(args.repeats):
-            b_tot, b_conv, b_load, b_disk, b_dig = _run_baseline(
-                fp8_dir, build_shell, device=args.device, block_mode=block_mode, scratch_dir=tmpdir
+            b_tot, b_conv, b_load, b_disk, b_dig, b_stats, b_wire = _run_baseline(
+                fp8_dir,
+                build_shell,
+                device=args.device,
+                block_mode=block_mode,
+                scratch_dir=tmpdir,
+                ep_config=ep_config,
             )
-            s_tot, s_dig = _run_streaming(fp8_dir, build_shell, device=args.device, block_size=block_size)
+            s_tot, s_dig, s_stats, s_wire = _run_streaming(
+                fp8_dir, build_shell, device=args.device, block_size=block_size, ep_config=ep_config
+            )
 
             if baseline_digests is None:
                 baseline_digests = b_dig
             if streaming_digests is None:
                 streaming_digests = s_dig
+            if baseline_stats is None:
+                baseline_stats = b_stats
+                wire_bytes_baseline = b_wire
+            if streaming_stats is None:
+                streaming_stats = s_stats
+                wire_bytes_streaming = s_wire
             assert b_dig == s_dig, f"SHA-256 bit-identity check FAILED on repeat {rep}"
+            assert b_dig == baseline_digests, "the baseline's digests drifted between repeats"
+            assert s_dig == streaming_digests, "the streaming side's digests drifted between repeats"
+            assert b_stats == baseline_stats, "the baseline's accounting drifted between repeats"
+            assert s_stats == streaming_stats, "the streaming side's accounting drifted between repeats"
 
             baseline_totals.append(b_tot)
             baseline_converts.append(b_conv)
@@ -311,20 +454,33 @@ def main() -> None:
             streaming_totals.append(s_tot)
             baseline_disk_written = b_disk
 
+        if args.ep_ranks == 1:
+            assert wire_bytes_baseline == 2 * total_params, (
+                f"the BF16 baseline reads {wire_bytes_baseline} bytes but 2 * total_params is {2 * total_params}"
+            )
+        assert wire_bytes_streaming > 0, "a streaming load of FP8 weights moves no bytes"
+        measured_h2d = streaming_stats["h2d_bytes"]
+        if measured_h2d:
+            assert measured_h2d == wire_bytes_streaming, (
+                f"the loader counted {measured_h2d} host-to-device bytes where the plan set reads "
+                f"{wire_bytes_streaming}: the wire accounting and the checkpoint disagree"
+            )
+        wire_bytes_source = "loader_stats" if measured_h2d else "plan_arithmetic"
+
         base_med = statistics.median(baseline_totals)
         stream_med = statistics.median(streaming_totals)
         speedup = base_med / stream_med
         base_gib_s = bf16_gib / base_med
         stream_gib_s = bf16_gib / stream_med
-        all_digests_sha = hashlib.sha256(
-            json.dumps(streaming_digests, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        all_digests_sha = hashlib.sha256(json.dumps(streaming_digests, sort_keys=True).encode("utf-8")).hexdigest()
 
         summary = {
             "mode": args.mode,
             "device": args.device,
             "repeats": args.repeats,
             "seed": args.seed,
+            "ep_ranks": args.ep_ranks,
+            "dequant_device": dequant_device,
             "total_params": total_params,
             "bf16_gib": round(bf16_gib, 4),
             "fp8_checkpoint_mib": round(fp8_disk_bytes / (1024**2), 2),
@@ -334,9 +490,17 @@ def main() -> None:
             "baseline_convert_median_s": round(statistics.median(baseline_converts), 4),
             "baseline_load_median_s": round(statistics.median(baseline_loads), 4),
             "streaming_median_s": round(stream_med, 4),
+            "streaming_rep_s": [round(elapsed, 4) for elapsed in streaming_totals],
             "speedup": round(speedup, 3),
             "baseline_gib_per_s": round(base_gib_s, 3),
             "streaming_gib_per_s": round(stream_gib_s, 3),
+            "h2d_wire_bytes_streaming": wire_bytes_streaming,
+            "h2d_wire_bytes_baseline_bf16": wire_bytes_baseline,
+            "wire_bytes_source": wire_bytes_source,
+            "wire_saving_pct": round(100.0 * (1.0 - wire_bytes_streaming / wire_bytes_baseline), 2),
+            "staging_bytes": streaming_stats["staging_bytes"],
+            "dequant_bytes": streaming_stats["dequant_bytes"],
+            "fp8_streamed": streaming_stats["fp8_streamed"],
             "tensors_verified": len(streaming_digests or {}),
             "sha256_bit_identical": True,
             "combined_sha256": all_digests_sha,

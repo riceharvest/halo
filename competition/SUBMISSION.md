@@ -19,11 +19,16 @@ Mistral Small 4 ships as FP8-E4M3, and Halo could only train it after converting
 disk, which took 19 minutes and about 450 GiB of free space. This branch dequantizes each weight while it
 reads it from the shards and writes nothing to disk.
 
-The dequantization and a one-deep pinned-memory prefetcher live in
-`halo/model_loading/lazy_safetensors/fp8_streaming.py`. `materialization.py` runs the pinned read, the
-asynchronous host-to-device copy and the device-side dequantization as a pipeline, and `parallel/lazy_plan.py`
-admits an FP8 checkpoint to the lazy path and slices a per-expert scale for the experts an expert-parallel rank
-owns. `MISTRAL4.lazy_decodes_fp8` in `halo/models/moe/family_specs.py` enables the path for the family,
+The dequantization and the pinned host ring feeding it live in
+`halo/model_loading/lazy_safetensors/fp8_streaming.py`: slots that grow to the largest tensor staged in each and
+are then reused, so the host footprint follows the ring and not the checkpoint's size, several reader threads, a
+read order taken from each shard's own header so the reads stay sequential, and the expert slice taken on the host
+before anything is copied. `materialization.py` splits the move over two device streams: one copies a plan's raw
+checkpoint bytes and its scale host to device, the other waits on that copy and dequantizes, so a tensor's
+dequantization overlaps the next one's transfer. `parallel/lazy_plan.py` admits an FP8 checkpoint to the lazy path
+and slices a per-expert scale for the experts an expert-parallel rank owns.
+
+`MISTRAL4.lazy_decodes_fp8` in `halo/models/moe/family_specs.py` enables the path for the family,
 `HALO_STREAMING_FP8_LOAD=0` disables it, and other families reach it with `HALO_STREAMING_FP8_LOAD=1`. Every
 weight it produces is bit-identical to the offline conversion, so a run trains the same rows with the same
 token IDs as the base commit.
@@ -64,8 +69,10 @@ Nothing. The FP8 scale layouts follow Mistral's released checkpoint and the conv
 
 - The reported runs use a synthetic 109M-parameter checkpoint, so they say nothing about how the real shards
   load from a disk.
-- The host that measured these has no GPU. `AsyncPinnedPrefetcher`, the pinned host staging and the overlap on a
-  copy stream are exercised only by reading the code, since no run on this host reached them.
+- The host that measured these has no GPU. The pinned ring, its slot reuse, the shard read order and the
+  prefetcher are covered by CPU tests that stand a fake event in for the CUDA one; the two device streams, the
+  asynchronous host-to-device copy and the device-side dequantization are exercised only by reading the code,
+  since no run on this host reached them.
 - `run.command` names a script this branch adds, so it does not exist on the base commit and its base side
   cannot be replayed there. The script measures both sides itself in one process.
 - The route-sort tile change is untimed.

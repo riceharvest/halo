@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,10 +25,14 @@ from halo.model_loading.lazy_safetensors.conversion import FanIn
 from halo.model_loading.lazy_safetensors.fp8_streaming import (
     FP8_SCALE_SUFFIX,
     AsyncPinnedPrefetcher,
+    PinnedRing,
     async_h2d_enabled,
-    dequantize_fp8_tensor,
+    dequantize_fp8_weight,
     is_fp8_tensor,
+    read_order,
     slice_scale_for_expert_shard,
+    staging_slots,
+    staging_threads,
     streaming_fp8_enabled,
 )
 from halo.models.introspection.param_roles import fp32_pinned_names
@@ -59,6 +64,40 @@ class WeightPlan:
     def disk_keys(self) -> tuple[str, ...]:
         """Every checkpoint key this plan reads: its own, then a fan-in's siblings."""
         return (self.disk_key, *(sibling for op in self.ops if isinstance(op, FanIn) for sibling in op.siblings))
+
+
+@dataclass
+class LoadStats:
+    """What one :meth:`SafetensorsWeightLoader.load_into_model` moved, in the units a wire-byte report wants:
+    ``h2d_bytes`` counts the bytes copied host to device as they sit on disk (a raw FP8 weight is one byte per
+    parameter, never its dequantized output), ``dequant_bytes`` the bytes of dequantized output produced, and
+    ``staging_bytes`` the peak pinned host footprint the staging ring held. The synchronous path copies on one
+    stream and reports ``h2d_bytes`` 0."""
+
+    tensors: int = 0
+    expert_sharded: int = 0
+    fp8_streamed: int = 0
+    h2d_bytes: int = 0
+    dequant_bytes: int = 0
+    staging_bytes: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        """The counters by field name, for a benchmark's or a manifest's report."""
+        return {
+            "tensors": self.tensors,
+            "expert_sharded": self.expert_sharded,
+            "fp8_streamed": self.fp8_streamed,
+            "h2d_bytes": self.h2d_bytes,
+            "dequant_bytes": self.dequant_bytes,
+            "staging_bytes": self.staging_bytes,
+        }
+
+
+def _hold_for_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+    """Keep a CUDA ``tensor`` the copy stream allocated from returning to the allocator while ``stream`` still reads
+    it: the assigned model tensor lives on, but a scale or an intermediate does not."""
+    if tensor.is_cuda:
+        tensor.record_stream(stream)
 
 
 def materialize_weight_plan(plan: WeightPlan, read: Callable[[str, WeightPlan], torch.Tensor]) -> torch.Tensor:
@@ -140,8 +179,10 @@ class SafetensorsWeightLoader:
 
     When ``streaming_fp8`` is active (default-on unless ``HALO_STREAMING_FP8_LOAD=0``) and an FP8 weight tensor has a
     co-located ``<disk_key>_scale_inv`` in ``weight_map``, the tensor is dequantized on the fly (static scalar,
-    per-expert 1-D, or block-scaled 2-D/3-D) without an offline FP8 -> BF16 conversion pass. On CUDA devices, reads
-    overlap with non-blocking pinned-memory H2D transfers and GPU-side dequantization.
+    per-expert 1-D, or block-scaled 2-D/3-D) without an offline FP8 -> BF16 conversion pass. On CUDA devices a pinned
+    staging ring feeds the readers and two streams split the move: one copies a plan's raw checkpoint bytes (and its
+    scale) host to device, the other waits on that copy and dequantizes, so a tensor's dequantization overlaps the next
+    one's transfer. ``stats`` reports the bytes each step moved.
     """
 
     def __init__(
@@ -159,6 +200,12 @@ class SafetensorsWeightLoader:
         self._fp8_block_size = fp8_block_size
         self._streaming_fp8 = streaming_fp8_enabled(default=True) if streaming_fp8 is None else streaming_fp8
         self._handles: dict = {}
+        self._stats = LoadStats()
+
+    @property
+    def stats(self) -> LoadStats:
+        """What the last :meth:`load_into_model` moved; reset at the start of each load."""
+        return self._stats
 
     def load_into_model(
         self,
@@ -172,36 +219,52 @@ class SafetensorsWeightLoader:
         the family pins it."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
-        use_async_cuda = (
-            torch.cuda.is_available()
-            and str(self._device).startswith("cuda")
-            and async_h2d_enabled()
-            and len(live) > 1
-        )
-        if use_async_cuda:
-            self._load_into_model_async_cuda(model, live, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned)
+        self._stats = LoadStats(tensors=len(live))
+        ring = self._staging_ring(live)
+        if ring is not None:
+            self._load_into_model_async_cuda(model, live, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned, ring=ring)
             return
 
         try:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)
-            expert_sharded = 0
-            fp8_dequantized = 0
             for plan in live:
                 # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                 tensor = materialize_weight_plan(plan, self._read)
                 scale = self._maybe_read_scale(plan, tensor)
-                did_dequant = self._finalize_and_assign(
+                dequant_bytes = self._finalize_and_assign(
                     model, plan, tensor, scale, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned
                 )
-                expert_sharded += plan.action == WeightAction.EXPERT_SHARD
-                fp8_dequantized += did_dequant
-            fp8_note = f", {fp8_dequantized} streamed from FP8" if fp8_dequantized else ""
-            logger.info(
-                f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded{fp8_note}) to device={self._device}"
-            )
+                self._stats.expert_sharded += plan.action == WeightAction.EXPERT_SHARD
+                self._stats.dequant_bytes += dequant_bytes
+                self._stats.fp8_streamed += dequant_bytes > 0
+            self._log_loaded()
         finally:
             self._handles.clear()
+
+    def _staging_ring(self, live: list[WeightPlan]) -> PinnedRing | None:
+        """The pinned ring the CUDA pipeline stages reads in, or ``None`` for the synchronous path, saying why.
+
+        A ring holds no host memory until a reader stages into it, so building one here cannot fail; a page-locked
+        allocation that does fail raises out of the reader, on the consumer's thread, rather than shrinking the load
+        quietly."""
+        slots, threads = staging_slots(), staging_threads()
+        if not torch.cuda.is_available():
+            reason = "torch reports no CUDA device"
+        elif not str(self._device).startswith("cuda"):
+            reason = f"device={self._device} is not a CUDA device"
+        elif not async_h2d_enabled():
+            reason = "HALO_STREAMING_FP8_ASYNC_H2D=0"
+        elif len(live) < 2:
+            reason = f"{len(live)} weight plan(s) cannot fill a pipeline"
+        else:
+            logger.info(
+                f"Loading {len(live)} parameters to device={self._device} through the pinned staging pipeline "
+                f"({slots} slots, {threads} reader threads)."
+            )
+            return PinnedRing(slots)
+        logger.info(f"Loading {len(live)} parameters to device={self._device} synchronously: {reason}.")
+        return None
 
     def _load_into_model_async_cuda(
         self,
@@ -211,17 +274,21 @@ class SafetensorsWeightLoader:
         dtype: torch.dtype | None,
         keep_fp32: frozenset[str],
         pinned: frozenset[str],
+        ring: PinnedRing,
     ) -> None:
-        """Overlap CPU safetensors reads (pinned) with async H2D copy and GPU FP8 -> BF16 dequantization."""
+        """Overlap CPU safetensors reads (pinned, staged in ``ring``) with non-blocking H2D copies on one stream and
+        GPU FP8 -> BF16 dequantization on a second, which waits on the copy of each tensor."""
         cpu_handles: dict = {}
+        handles_lock = threading.Lock()
 
         def _cpu_handle(shard_file: str):
-            handle = cpu_handles.get(shard_file)
-            if handle is None:
-                handle = cpu_handles[shard_file] = safe_open(
-                    os.path.join(self._model_path, shard_file), framework="pt", device="cpu"
-                )
-            return handle
+            with handles_lock:
+                handle = cpu_handles.get(shard_file)
+                if handle is None:
+                    handle = cpu_handles[shard_file] = safe_open(
+                        os.path.join(self._model_path, shard_file), framework="pt", device="cpu"
+                    )
+                return handle
 
         def _read_cpu(disk_key: str, plan: WeightPlan) -> torch.Tensor:
             return self._read_with_handle(disk_key, plan, _cpu_handle)
@@ -231,36 +298,61 @@ class SafetensorsWeightLoader:
             scale = self._maybe_read_scale(plan, tensor, handle_fn=_cpu_handle)
             return tensor, scale
 
-        # Validate all primary shards exist before spawning the prefetch thread.
-        for shard_file in sorted({plan.shard_file for plan in live}):
-            _cpu_handle(shard_file)
-
         copy_stream = torch.cuda.Stream(device=self._device)
-        expert_sharded = 0
-        fp8_dequantized = 0
+        dequant_stream = torch.cuda.Stream(device=self._device)
         try:
-            with AsyncPinnedPrefetcher(pin_memory=True) as prefetcher:
-                future = prefetcher.submit(partial(_fetch_plan, live[0]))
-                for idx, plan in enumerate(live):
-                    tensor_cpu, scale_cpu = future.result()
-                    if idx + 1 < len(live):
-                        future = prefetcher.submit(partial(_fetch_plan, live[idx + 1]))
+            # Validate all primary shards exist before spawning the prefetch threads.
+            for shard_file in sorted({plan.shard_file for plan in live}):
+                _cpu_handle(shard_file)
+            with AsyncPinnedPrefetcher(_fetch_plan, ring=ring, threads=staging_threads()) as prefetcher:
+                prefetcher.start(read_order(live, self._model_path))
+                for _ in live:
+                    staged = prefetcher.next()
+                    plan = staged.plan
                     with torch.cuda.stream(copy_stream):
-                        tensor = tensor_cpu.to(self._device, non_blocking=True)
-                        scale = scale_cpu.to(self._device, non_blocking=True) if scale_cpu is not None else None
-                        did_dequant = self._finalize_and_assign(
-                            model, plan, tensor, scale, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned
+                        tensor = staged.weight.to(self._device, non_blocking=True)
+                        scale = None if staged.scale is None else staged.scale.to(self._device, non_blocking=True)
+                        self._stats.h2d_bytes += tensor.nbytes + (0 if scale is None else scale.nbytes)
+                        copied = torch.cuda.Event()
+                        copied.record(copy_stream)
+                    # The slot's pinned host bytes are free again only once the copy of them has retired.
+                    staged.release(copied)
+                    with torch.cuda.stream(dequant_stream):
+                        dequant_stream.wait_event(copied)
+                        # Both device copies were allocated on the copy stream and are read here.
+                        _hold_for_stream(tensor, dequant_stream)
+                        if scale is not None:
+                            _hold_for_stream(scale, dequant_stream)
+                        dequant_bytes = self._finalize_and_assign(
+                            model,
+                            plan,
+                            tensor,
+                            scale,
+                            dtype=dtype,
+                            keep_fp32=keep_fp32,
+                            pinned=pinned,
+                            stream=dequant_stream,
                         )
-                    expert_sharded += plan.action == WeightAction.EXPERT_SHARD
-                    fp8_dequantized += did_dequant
-            torch.cuda.current_stream(self._device).wait_stream(copy_stream)
-            fp8_note = f", {fp8_dequantized} streamed from FP8" if fp8_dequantized else ""
-            logger.info(
-                f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded{fp8_note}) "
-                f"to device={self._device} (async pinned H2D)"
-            )
+                    self._stats.expert_sharded += plan.action == WeightAction.EXPERT_SHARD
+                    self._stats.dequant_bytes += dequant_bytes
+                    self._stats.fp8_streamed += dequant_bytes > 0
+                # The assigned tensors are read from the caller's stream, after both halves of every plan.
+                caller = torch.cuda.current_stream(self._device)
+                caller.wait_stream(copy_stream)
+                caller.wait_stream(dequant_stream)
+                self._stats.staging_bytes = ring.capacity_bytes()
+            self._log_loaded()
         finally:
+            ring.close()
             cpu_handles.clear()
+
+    def _log_loaded(self) -> None:
+        stats = self._stats
+        fp8_note = f", {stats.fp8_streamed} streamed from FP8" if stats.fp8_streamed else ""
+        logger.info(
+            f"Loaded {stats.tensors} parameters ({stats.expert_sharded} expert-sharded{fp8_note}) "
+            f"to device={self._device} ({stats.h2d_bytes} B host-to-device, {stats.staging_bytes} B pinned staging)"
+        )
 
     def _finalize_and_assign(
         self,
@@ -272,7 +364,11 @@ class SafetensorsWeightLoader:
         dtype: torch.dtype | None,
         keep_fp32: frozenset[str],
         pinned: frozenset[str],
-    ) -> bool:
+        stream: torch.cuda.Stream | None = None,
+    ) -> int:
+        """Dequantize, cast to the plan's dtype and install the tensor; returns the bytes of dequantized output, 0 when
+        the tensor arrived at its stored dtype. ``stream`` queues the dequantization on the pipeline's dequant stream
+        and is ``None`` on the synchronous path."""
         sharded = plan.action == WeightAction.EXPERT_SHARD
         verify_loaded_shape(
             model,
@@ -290,8 +386,13 @@ class SafetensorsWeightLoader:
                 out_dtype = torch.float32
             else:
                 out_dtype = dtype or torch.bfloat16
-            tensor = dequantize_fp8_tensor(
-                tensor, scale, block_size=self._fp8_block_size, name=plan.model_key, out_dtype=out_dtype
+            tensor = dequantize_fp8_weight(
+                tensor,
+                scale,
+                block_size=self._fp8_block_size,
+                name=plan.model_key,
+                out_dtype=out_dtype,
+                stream=stream,
             )
             dequantized = True
         elif tensor.is_floating_point() and is_param:
@@ -301,7 +402,7 @@ class SafetensorsWeightLoader:
         elif tensor.is_floating_point() and plan.model_key in pinned:
             tensor = tensor.to(torch.float32)
         assign_tensor_to_model(model, plan.model_key, tensor)
-        return dequantized
+        return tensor.nbytes if dequantized else 0
 
     def _maybe_read_scale(
         self, plan: WeightPlan, tensor: torch.Tensor, *, handle_fn: Callable[[str], object] | None = None
@@ -333,9 +434,7 @@ class SafetensorsWeightLoader:
             )
         return handle
 
-    def _read_with_handle(
-        self, disk_key: str, plan: WeightPlan, handle_fn: Callable[[str], object]
-    ) -> torch.Tensor:
+    def _read_with_handle(self, disk_key: str, plan: WeightPlan, handle_fn: Callable[[str], object]) -> torch.Tensor:
         """``disk_key`` read the way ``plan`` reads its own key: whole, or this rank's expert slice."""
         shard_file = self._weight_map.get(disk_key)
         if shard_file is None:
