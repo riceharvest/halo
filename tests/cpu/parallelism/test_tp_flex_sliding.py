@@ -119,15 +119,7 @@ def _worker(rank: int, case: str, checkpoint: str | None, dp: int, broken: str |
             softcap=kwargs.get("softcap") or None,
         )
         declared = attention_call(module)
-        admitted = sdpa_flex_sliding._flex_serves(
-            module,
-            query,
-            key,
-            value,
-            attention_mask,
-            kwargs.get("sliding_window"),
-            kwargs.get("scaling"),
-        )
+        admitted = sdpa_flex_sliding._flex_serves(module, query, key, value, attention_mask, kwargs.get("scaling"))
         calls.append({"declared": list(declared), "received": list(received), "admitted": admitted})
         return sdpa(module, query, key, value, attention_mask, **kwargs)
 

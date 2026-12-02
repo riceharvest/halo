@@ -188,7 +188,7 @@ def _runtime_calls(model, lengths: list[int]) -> tuple[set[tuple[int, int, int, 
         if getattr(module, "is_causal", False) and query.shape[-1] <= sdpa_flex_sliding.FLASH_MAX_HEAD_DIM:
             made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], kwargs.get("scaling"))
             seen.add(made)
-            if not sdpa_flex_sliding._flex_serves(module, query, key, value, _full_mask(query, key), None, made[-1]):
+            if not sdpa_flex_sliding._flex_serves(module, query, key, value, _full_mask(query, key), made[-1]):
                 refused.append((type(module).__name__, made))
         return sdpa(module, query, key, value, attention_mask, **kwargs)
 
@@ -247,7 +247,7 @@ def test_a_packed_full_mask_reduces_to_exactly_its_tiles(lengths, pad):
 def _flex_serves(query, key, mask, window, *, value=None, scaling=0.125, module=None) -> bool:
     value = key if value is None else value
     module = module or causal_attention(scaling=0.125, sliding_window=window)
-    return sdpa_flex_sliding._flex_serves(module, query, key, value, mask, window, scaling)
+    return sdpa_flex_sliding._flex_serves(module, query, key, value, mask, scaling)
 
 
 def test_flex_serves_masked_rows_past_a_tile_on_narrow_heads():
@@ -257,7 +257,9 @@ def test_flex_serves_masked_rows_past_a_tile_on_narrow_heads():
     serves = _flex_serves
     assert serves(q, k, mask, None)
     assert serves(q, k, mask, 128)
-    assert not serves(q, k, mask, 300)  # every query within the window: no tile skipped
+    # Every query within the window: one dense causal block, which SDPA would run on its mem-efficient kernel through a
+    # dense bool mask at 8.5x this kernel's step time. The window no longer decides the path.
+    assert serves(q, k, mask, 300)
     assert not serves(q, k, None, None)  # unmasked calls keep SDPA's causal kernel
     assert not serves(q[..., :TILE, :], k[..., :TILE, :], mask[..., :TILE, :TILE], None)
     assert not serves(torch.zeros(2, 4, 300, 512), k, mask, None)  # past the widest head flex runs here
@@ -325,6 +327,41 @@ def test_full_layer_flex_matches_per_document_attention():
     real = sum(lengths)
     assert fro_rel_err(out[:, :real], torch.cat(expected, dim=2).transpose(1, 2)) < 1e-12
     assert torch.equal(out[:, real:], torch.zeros_like(out[:, real:]))  # a padded query attends nothing
+
+
+@pytest.mark.parametrize("lengths", ([TILE * 4], [300, TILE * 4 - 300]), ids=["one-document", "two-documents"])
+def test_a_row_no_longer_than_its_window_is_served_and_exact(lengths):
+    """A windowed layer whose row fits inside its window carries the mask of its documents alone, which is what the
+    1024-token points of a 1024-window model run. The dense block mask FlexAttention is handed there must give the
+    attention the per-document path gives, or that row trains on arithmetic its longer rows never see."""
+    window, heads, kv_heads, dim = TILE * 4, 4, 2, 32
+    mask = _window(lengths, window)
+    assert torch.equal(mask, _documents(lengths)), "premise: the window cuts nothing from this row"
+    seq = sum(lengths)
+    generator = torch.Generator().manual_seed(3)
+    q = torch.randn(1, heads, seq, dim, dtype=torch.float64, generator=generator)
+    k = torch.randn(1, kv_heads, seq, dim, dtype=torch.float64, generator=generator)
+    v = torch.randn(1, kv_heads, seq, dim, dtype=torch.float64, generator=generator)
+    module = causal_attention(heads=heads, kv_heads=kv_heads, head_dim=dim, sliding_window=window)
+    assert sdpa_flex_sliding._flex_serves(module, q, k, v, mask[None, None], 1.0)
+    with torch.no_grad(), patch.object(sdpa_flex_sliding, "_compiled_flex", flex_attention):
+        out = sdpa_flex_sliding._block_sparse_attention(
+            q, k, v, sdpa_flex_sliding.row_block_masks(mask[None, None]), 1.0
+        )
+    expected, start = [], 0
+    for length in lengths:
+        rows = slice(start, start + length)
+        expected.append(
+            torch.nn.functional.scaled_dot_product_attention(
+                q[:, :, rows],
+                k[:, :, rows].repeat_interleave(heads // kv_heads, 1),
+                v[:, :, rows].repeat_interleave(heads // kv_heads, 1),
+                is_causal=True,
+                scale=1.0,
+            )
+        )
+        start += length
+    assert fro_rel_err(out, torch.cat(expected, dim=2).transpose(1, 2)) < 1e-12
 
 
 def _as_the_kernel_reads(block_mask: BlockMask) -> BlockMask:
