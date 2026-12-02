@@ -3,6 +3,7 @@ and the dense shards, and the forwarding rank streams them under hub names, PEFT
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -11,6 +12,7 @@ from typing import Protocol
 
 import torch
 from accelerate.utils import is_peft_model
+from torch.distributed.tensor import DTensor
 from transformers.core_model_loading import rename_source_key
 
 from halo.checkpoint.hub_layout import export_conversions, reversed_export_transforms, revert_conversions
@@ -424,15 +426,21 @@ class _HubForwarder:
         self._model = base_transformers_model(model)
         self._conversions = export_conversions(self._model)
         self._renamings, self._converters = reversed_export_transforms(self._conversions)
+        params = inspect.signature(client.update_named_param).parameters
+        self._client_accepts_owned = "owned" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
 
-    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True) -> None:
-        """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes."""
-        self._guard.run(partial(self._forward, name, tensor, bounded))
+    def send(self, name: str, tensor: torch.Tensor, *, bounded: bool = True, owned: bool = False) -> None:
+        """``bounded=False`` for a tensor the caller keeps alive and flushes itself, whose hold adds no bytes.
+        ``owned=True`` marks a freshly materialized/gathered tensor with no live model alias, skipping a redundant
+        snapshot copy."""
+        self._guard.run(partial(self._forward, name, tensor, bounded, owned))
 
     def flush(self) -> None:
         self._guard.run(self._revert_held)
 
-    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool) -> None:
+    def _forward(self, name: str, tensor: torch.Tensor, bounded: bool, owned: bool = False) -> None:
         for layer_name, layer in self._ep_layers.items():
             prefix = f"{layer_name}."
             if name.startswith(prefix):
@@ -443,11 +451,11 @@ class _HubForwarder:
             if name is None:
                 return
         if not self._conversions:
-            self._emit(name, tensor)
+            self._emit(name, tensor, owned=owned)
             return
         renamed, claimed_by = rename_source_key(name, self._renamings, self._converters, reverse=True)
         if claimed_by is None:
-            self._emit(renamed, tensor)
+            self._emit(renamed, tensor, owned=owned)
             return
         self._held[name] = tensor
         if not bounded:
@@ -470,14 +478,17 @@ class _HubForwarder:
         for hub_name, hub_tensor in revert_conversions(self._model, held, self._conversions).items():
             self._emit(hub_name, hub_tensor)
 
-    def _emit(self, hub_name: str, tensor: torch.Tensor) -> None:
+    def _emit(self, hub_name: str, tensor: torch.Tensor, *, owned: bool = False) -> None:
         """Under block-FP8 rollouts a selected weight goes out as the fp8 values and scales the server stores."""
         if self._fp8_plan is None:
-            self._client.update_named_param(hub_name, tensor)
+            if owned and self._client_accepts_owned:
+                self._client.update_named_param(hub_name, tensor, owned=True)
+            else:
+                self._client.update_named_param(hub_name, tensor)
             return
         for sent_name, sent in self._fp8_plan.expand(hub_name, tensor):
-            # A tensor the plan made is nobody else's; one it passed through still aliases the live weight.
-            self._client.update_named_param(sent_name, sent, owned=sent is not tensor)
+            # A tensor the plan made is nobody else's; one it passed through still aliases the live weight unless owned.
+            self._client.update_named_param(sent_name, sent, owned=owned or sent is not tensor)
 
 
 def _send_ep_expert_weights(
@@ -514,17 +525,20 @@ def _send_ep_expert_weights(
 
     for index in range(min(ahead, len(layers))):
         issue(index)
-    for index, (layer_name, _) in enumerate(layers):
+    for index, (layer_name, layer) in enumerate(layers):
         if index + ahead < len(layers):
             issue(index + ahead)
         pending = issued.popleft()
         gathered = guard.run(pending.finish) if forwarder is not None and pending is not None else None
         del pending
         if gathered:
+            # Collective gathers (ep_size > 1 or expert_tp_size > 1) always allocate fresh destination storage,
+            # so forwarding with owned=True avoids a redundant full-expert snapshot copy.
+            gathered_owned = layer.ep_config.ep_size > 1 or layer.expert_tp_size > 1
             for param_name, param_data in gathered.items():
                 # Alive in ``gathered`` until the flush below, so a hub split's hold costs nothing here; Step-3.7's
                 # fused bank alone is 5.6 GiB per layer at its release shape.
-                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False)
+                forwarder.send(f"{layer_name}.{param_name}", param_data, bounded=False, owned=gathered_owned)
             # Per layer, so a hub split of these experts never outlives the next gather.
             forwarder.flush()
             del param_data  # the loop's last binding would hold one tensor through the next gather
@@ -553,12 +567,15 @@ def _send_dense_weights(
     folded: set[int] = set()
     # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
     for name, param in _dense_params(model, ep_layers):
-        if id(param) in folds:
+        is_folded = id(param) in folds
+        if is_folded:
             folded.add(id(param))
+        is_owned = is_folded or isinstance(param, DTensor) or isinstance(param.data, DTensor)
         data = materialize_dtensor(lora_folded_data(param, folds))
         if forwarder is not None:
-            # An unfolded param aliases the live weight; the client snapshots it, so no clone.
-            forwarder.send(name, data)
+            # An unfolded non-DTensor param aliases the live weight (owned=False -> snapshot copy);
+            # a freshly materialized DTensor or folded LoRA tensor has no live alias (owned=True -> zero-copy).
+            forwarder.send(name, data, owned=is_owned)
         # Dropped before the next gather, so two full tensors are never alive at once.
         del data
     _reject_unpushed_folds(model, folds, folded)

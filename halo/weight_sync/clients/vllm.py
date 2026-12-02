@@ -29,10 +29,13 @@ from halo.weight_sync.clients.base import (
 )
 from halo.weight_sync.clients.server_calls import AsyncCall, announced_wait
 from halo.weight_sync.staging import PackedChunkStager, StagedChunk
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S
+from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync
 from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES, PACKED_NUM_BUFFERS, broadcast_packed
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator, UniqueIdStore
 from halo.weight_sync.transport.rendezvous import RendezvousListener
+
+# Captured at import so tests monkeypatching ``vllm_client.broadcast_packed`` keep their original call signature.
+_DEFAULT_BROADCAST_PACKED = broadcast_packed
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +327,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
             # With no __del__, a dropped communicator's ncclComm and pinned memory outlive every retired client.
             self._transport.abort()
         self._packed_streams = None
+        self._packed_stream_events = [None] * PACKED_NUM_BUFFERS
+        self._packed_stream_cursor = 0
         if self._unique_id_store is not None:
             # Frees group_port; a comm thread parked in ncclCommInitRank still holds the store.
             self._unique_id_store.close()
@@ -333,6 +338,8 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         self._unique_id_store: UniqueIdStore | None = None
         # Created once on the communicator's device; flushes are serialized.
         self._packed_streams: list[torch.cuda.Stream] | None = None
+        self._packed_stream_events: list[torch.cuda.Event | None] = [None] * PACKED_NUM_BUFFERS
+        self._packed_stream_cursor: int = 0
 
     def verify_transport(self) -> None:
         self._require_communicator()
@@ -374,8 +381,35 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
         )
 
     def send_staged(self, staged: StagedChunk) -> None:
-        broadcast_packed(staged.wire, group=self._transport, streams=self._packed_streams, ready=staged.ready)
+        if broadcast_packed is _DEFAULT_BROADCAST_PACKED:
+            self._packed_stream_cursor = broadcast_packed(
+                staged.wire,
+                group=self._transport,
+                streams=self._packed_streams,
+                ready=staged.ready,
+                stream_offset=self._packed_stream_cursor,
+                stream_events=self._packed_stream_events,
+                on_reader=staged.add_reader,
+            )
+        else:
+            broadcast_packed(staged.wire, group=self._transport, streams=self._packed_streams, ready=staged.ready)
         logger.debug(f"Streamed {len(staged.wire)} packed buffers to vLLM")
+
+    def release_send_buffers(self) -> None:
+        """Settle any in-flight packed broadcast events before releasing the double-buffered pack arenas."""
+        events = self._packed_stream_events
+        self._packed_stream_events = [None] * PACKED_NUM_BUFFERS
+        self._packed_stream_cursor = 0
+        if self._transport is not None:
+            for event in events:
+                if event is not None:
+                    bounded_event_sync(
+                        event,
+                        timeout_s=CHUNK_SYNC_TIMEOUT_S,
+                        what="packed weight broadcast",
+                        abort=self._transport.abort,
+                    )
+        super().release_send_buffers()
 
     def _fail_chunk(self, error: Exception, declared: AsyncCall) -> NoReturn:
         self._raise_if_server_failed(error, declared)

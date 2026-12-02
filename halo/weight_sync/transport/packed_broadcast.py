@@ -2,11 +2,11 @@
 vendored from vLLM v0.18.0, Apache-2.0), and the send-buffer bookkeeping the staging shares: the caching allocator
 reuses a block only for the stream that allocated it and knows another stream's reads only once recorded."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
-from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_stream_sync
+from halo.weight_sync.transport.bounded_waits import CHUNK_SYNC_TIMEOUT_S, bounded_event_sync, bounded_stream_sync
 from halo.weight_sync.transport.pynccl import PyNcclCommunicator
 
 PACKED_BUFFER_BYTES = 1024 * 1024 * 1024
@@ -36,10 +36,11 @@ def hold_for_stream(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
         tensor.record_stream(stream)
 
 
-def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES) -> list[torch.Tensor]:
-    """``tensors`` concatenated as bytes on the current stream, into buffers that each close once past
-    ``buffer_size_bytes``. ``buffer_size_bytes`` and :data:`PACKED_NUM_BUFFERS` are wire parameters the consumer
-    unpacks with."""
+def _group_packed_tensors(
+    tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES
+) -> list[list[torch.Tensor]]:
+    """Group byte-flattened contiguous views of ``tensors`` into packed wire buffers, closing each group once past
+    ``buffer_size_bytes``."""
     groups: list[list[torch.Tensor]] = [[]]
     size = 0
     for tensor in tensors:
@@ -49,7 +50,42 @@ def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKE
         if size > buffer_size_bytes:
             groups.append([])
             size = 0
-    return [torch.cat(group, dim=0) for group in groups if group]
+    return [group for group in groups if group]
+
+
+def pack_tensors(tensors: Sequence[torch.Tensor], buffer_size_bytes: int = PACKED_BUFFER_BYTES) -> list[torch.Tensor]:
+    """``tensors`` concatenated as bytes on the current stream, into buffers that each close once past
+    ``buffer_size_bytes``. ``buffer_size_bytes`` and :data:`PACKED_NUM_BUFFERS` are wire parameters the consumer
+    unpacks with. A single-tensor group is already contiguous ``uint8`` and is returned zero-copy."""
+    groups = _group_packed_tensors(tensors, buffer_size_bytes)
+    return [group[0] if len(group) == 1 else torch.cat(group, dim=0) for group in groups]
+
+
+def pack_tensors_into_arena(
+    tensors: Sequence[torch.Tensor],
+    arena_allocator: Callable[[int], torch.Tensor],
+    *,
+    buffer_size_bytes: int = PACKED_BUFFER_BYTES,
+) -> list[torch.Tensor]:
+    """Pack ``tensors`` identically to :func:`pack_tensors`, writing multi-tensor groups into a reusable ``uint8``
+    arena supplied by ``arena_allocator(needed_bytes)`` via ``torch.cat(..., out=...)`` to avoid per-chunk allocations.
+    Single-tensor groups are returned zero-copy without touching the arena."""
+    groups = _group_packed_tensors(tensors, buffer_size_bytes)
+    group_sizes = [sum(flat.numel() for flat in group) for group in groups]
+    needed = sum(size for group, size in zip(groups, group_sizes, strict=True) if len(group) > 1)
+    arena = arena_allocator(needed) if needed > 0 else None
+    buffers: list[torch.Tensor] = []
+    offset = 0
+    for group, size in zip(groups, group_sizes, strict=True):
+        if len(group) == 1:
+            buffers.append(group[0])
+            continue
+        assert arena is not None
+        dest = arena[offset : offset + size]
+        torch.cat(group, dim=0, out=dest)
+        buffers.append(dest)
+        offset += size
+    return buffers
 
 
 def broadcast_packed(
@@ -58,17 +94,43 @@ def broadcast_packed(
     streams: list[torch.cuda.Stream],
     *,
     ready: torch.cuda.Event | None,
-) -> None:
-    """Broadcast each of ``buffers`` as one NCCL op, on one of ``streams`` per buffer in turn, once ``ready`` (recorded
-    by the packing) has passed. The buffers are only read, so any number of communicators may send the same ones."""
+    stream_offset: int = 0,
+    stream_events: list[torch.cuda.Event | None] | None = None,
+    on_reader: Callable[[torch.cuda.Event], None] | None = None,
+) -> int:
+    """Broadcast each of ``buffers`` as one NCCL op, alternating across ``streams`` starting at ``stream_offset``,
+    once ``ready`` (recorded by the packing) has passed. The buffers are only read, so any number of communicators may
+    send the same ones. When ``stream_events`` is provided, each stream syncs only its own previous broadcast event
+    instead of polling an idle stream; returns the next ``stream_offset``."""
     if len(streams) != PACKED_NUM_BUFFERS:
         raise ValueError(f"streams must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(streams)}")
+    if stream_events is not None and len(stream_events) != PACKED_NUM_BUFFERS:
+        raise ValueError(
+            f"stream_events must match PACKED_NUM_BUFFERS ({PACKED_NUM_BUFFERS}), got {len(stream_events)}"
+        )
     for index, buffer in enumerate(buffers):
-        stream = streams[index % PACKED_NUM_BUFFERS]
+        slot = (stream_offset + index) % PACKED_NUM_BUFFERS
+        stream = streams[slot]
         # A server death mid-sync raises here instead of hanging the broadcast.
-        bounded_stream_sync(stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort)
+        if stream_events is not None:
+            previous = stream_events[slot]
+            if previous is not None:
+                bounded_event_sync(
+                    previous, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort
+                )
+                stream_events[slot] = None
+        else:
+            bounded_stream_sync(stream, timeout_s=CHUNK_SYNC_TIMEOUT_S, what="packed weight broadcast", abort=group.abort)
         with torch.cuda.stream(stream):
             if ready is not None:
                 stream.wait_event(ready)
             hold_for_stream(buffer, stream)
             group.broadcast(buffer)
+            if stream_events is not None or on_reader is not None:
+                done = torch.cuda.Event()
+                done.record(stream)
+                if stream_events is not None:
+                    stream_events[slot] = done
+                if on_reader is not None:
+                    on_reader(done)
+    return (stream_offset + len(buffers)) % PACKED_NUM_BUFFERS

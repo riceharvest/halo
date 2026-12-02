@@ -61,6 +61,9 @@ class AsyncCall:
         self.error: Exception | None = None
         self.result = None
         self.name = name
+        self._done = False
+        self._waiters_lock = threading.Lock()
+        self._waiters: list[threading.Condition] = []
         self._thread = threading.Thread(target=self._run, args=(fn,), daemon=True)
         self._thread.start()
 
@@ -69,6 +72,22 @@ class AsyncCall:
             self.result = fn()
         except Exception as e:
             self.error = e
+        finally:
+            with self._waiters_lock:
+                self._done = True
+                waiters = list(self._waiters)
+                self._waiters.clear()
+            for cond in waiters:
+                with cond:
+                    cond.notify_all()
+
+    def _register_waiter(self, cond: threading.Condition) -> bool:
+        """Register ``cond`` to be notified on completion; returns ``True`` if already done."""
+        with self._waiters_lock:
+            if self._done:
+                return True
+            self._waiters.append(cond)
+            return False
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -89,16 +108,26 @@ class AsyncCall:
 
 
 def wait_for_calls(calls: list[AsyncCall], timeout: float) -> None:
-    """Block until every call returned, raising as soon as one fails. Polled, as the halves of a group formation
-    complete only together and a serial join would park once the other side failed."""
+    """Block until every call returned, raising as soon as one fails. Event-driven via a shared condition variable so
+    a group's chunk wakes immediately without polling delay."""
     deadline = time.monotonic() + timeout
+    cond = threading.Condition()
+    for call in calls:
+        register = getattr(call, "_register_waiter", None)
+        if register is not None:
+            register(cond)
     while True:
         for call in calls:
             if call.error is not None:
                 raise call.error
         if not any(call.is_alive() for call in calls):
             return
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
             blocked = ", ".join(call.name for call in calls if call.is_alive())
             raise TimeoutError(f"Weight-transfer setup still blocked after {timeout:.0f}s: {blocked}")
-        time.sleep(_POLL_PERIOD_S)
+        with cond:
+            # Re-check under lock to avoid missing a notification between the loop above and entering wait().
+            if any(call.error is not None for call in calls) or not any(call.is_alive() for call in calls):
+                continue
+            cond.wait(timeout=min(remaining, _POLL_PERIOD_S))

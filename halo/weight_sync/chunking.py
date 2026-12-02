@@ -74,7 +74,12 @@ def declared_co_load_groups(
 
 def resolve_sync_device(device: torch.device | str | int) -> torch.device:
     """The explicit ``cuda:N`` form of ``device``, as ``torch.device("cuda")`` compares unequal to ``cuda:0``."""
-    resolved = device if isinstance(device, torch.device) else torch.device(device)
+    if isinstance(device, torch.device):
+        resolved = device
+    elif isinstance(device, int):
+        resolved = torch.device("cuda", device)
+    else:
+        resolved = torch.device(device)
     if resolved.type == "cuda" and resolved.index is None:
         resolved = torch.device("cuda", torch.cuda.current_device())
     return resolved

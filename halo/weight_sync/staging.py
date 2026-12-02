@@ -10,7 +10,16 @@ from contextlib import AbstractContextManager, nullcontext
 import torch
 
 from halo.weight_sync.chunking import WEIGHT_SYNC_CHUNK_BYTES
-from halo.weight_sync.transport.packed_broadcast import allocate_send_buffer, hold_for_stream, pack_tensors
+from halo.weight_sync.transport.packed_broadcast import (
+    PACKED_NUM_BUFFERS,
+    allocate_send_buffer,
+    hold_for_stream,
+    pack_tensors,
+    pack_tensors_into_arena,
+)
+
+# Captured at import so tests that monkeypatch ``staging.pack_tensors`` still intercept staging directly.
+_DEFAULT_PACK_TENSORS = pack_tensors
 
 
 def _on(stream: torch.cuda.Stream | None) -> AbstractContextManager:
@@ -96,21 +105,75 @@ class ChunkStager(ABC):
 
 
 class PackedChunkStager(ChunkStager):
-    """A chunk packed into byte buffers of the packed wire format, one fresh allocation per chunk."""
+    """A chunk packed into byte buffers of the packed wire format, reusing a double-buffered pair of arenas on a
+    dedicated pack stream so chunk ``k`` packs concurrently with chunk ``k-1``'s NCCL broadcast without per-chunk
+    allocation churn."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._arenas: list[torch.Tensor | None] = [None] * PACKED_NUM_BUFFERS
+        self._slot_readers: list[list[torch.cuda.Event]] = [[] for _ in range(PACKED_NUM_BUFFERS)]
+        self._slot = 0
+        self._last_slot: int | None = None
+        self._stream: torch.cuda.Stream | None = None
 
     @property
     def staged_bytes(self) -> int:
+        arena_bytes = sum(arena.nbytes for arena in self._arenas if arena is not None)
+        if arena_bytes:
+            return arena_bytes
         return 0 if self._staged is None else sum(buffer.nbytes for buffer in self._staged.wire)
 
     def _stage(self, tensors: Sequence[torch.Tensor], readers: list[torch.cuda.Event]) -> StagedChunk:
-        stream = torch.cuda.current_stream(tensors[0].device) if tensors[0].is_cuda else None
-        if stream is not None:
-            for tensor in tensors:
-                hold_for_stream(tensor, stream)
-        return StagedChunk(tensors, pack_tensors(tensors), _record_ready(stream))
+        if pack_tensors is not _DEFAULT_PACK_TENSORS:
+            stream = torch.cuda.current_stream(tensors[0].device) if tensors[0].is_cuda else None
+            if stream is not None:
+                for tensor in tensors:
+                    hold_for_stream(tensor, stream)
+            return StagedChunk(tensors, pack_tensors(tensors), _record_ready(stream))
+
+        if self._last_slot is not None and readers:
+            self._slot_readers[self._last_slot] = list(readers)
+        slot = self._slot
+        self._last_slot = slot
+        self._slot = (slot + 1) % PACKED_NUM_BUFFERS
+        slot_readers = self._slot_readers[slot]
+        self._slot_readers[slot] = []
+
+        device = tensors[0].device
+        caller = None
+        if device.type == "cuda":
+            caller = torch.cuda.current_stream(device)
+            if self._stream is None:
+                self._stream = torch.cuda.Stream(device=device)
+            # Wait for the caller's snapshots/gathers and for the readers of the reused slot (2 chunks ago),
+            # not the previous chunk's readers, so packing overlaps with the previous chunk's NCCL broadcast.
+            self._stream.wait_stream(caller)
+            for reader in slot_readers:
+                self._stream.wait_event(reader)
+
+        def get_arena(needed: int) -> torch.Tensor:
+            arena = self._arenas[slot]
+            if arena is None or arena.numel() < needed:
+                if caller is None:
+                    arena = torch.empty(needed, dtype=torch.uint8, device=device)
+                else:
+                    arena = allocate_send_buffer(needed, device, pool_stream=caller, send_stream=self._stream)
+                self._arenas[slot] = arena
+            return arena
+
+        with _on(self._stream if caller is not None else None):
+            wire = pack_tensors_into_arena(tensors, get_arena)
+            if caller is not None:
+                for tensor in tensors:
+                    hold_for_stream(tensor, self._stream)
+        return StagedChunk(tensors, wire, _record_ready(self._stream if caller is not None else None))
 
     def _drop_buffers(self) -> None:
-        """Nothing is held between chunks beyond the last one."""
+        self._arenas = [None] * PACKED_NUM_BUFFERS
+        self._slot_readers = [[] for _ in range(PACKED_NUM_BUFFERS)]
+        self._slot = 0
+        self._last_slot = None
 
 
 class ArenaChunkStager(ChunkStager):

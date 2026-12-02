@@ -26,6 +26,8 @@ def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, 
     """Wait for a recorded ``event``; when ``timeout_s`` passes or the wait fails, ``abort`` the transport (a
     kernel spinning on a dead peer hangs every later device sync) and raise."""
     deadline = time.monotonic() + timeout_s
+    # Start at 0.2 ms for fast NVLink transfers and back off to 1 ms, yielding the GIL on every step.
+    poll_s = 0.0002
     with _aborting_on_failure(abort):
         while not event.query():
             if time.monotonic() > deadline:
@@ -39,8 +41,9 @@ def bounded_event_sync(event: torch.cuda.Event, timeout_s: float, what: str, *, 
                     f"(NCCL_CUMEM_ENABLE). scripts/profiling/weight_sync_transport.py reports the "
                     f"transport the group actually formed on."
                 )
-            # 1 ms, as the poll is on the per-chunk critical path and still yields the GIL.
-            time.sleep(0.001)
+            time.sleep(poll_s)
+            if poll_s < 0.001:
+                poll_s = min(poll_s * 2.0, 0.001)
 
 
 def bounded_stream_sync(stream: torch.cuda.Stream, timeout_s: float, what: str, *, abort: Callable[[], None]) -> None:
