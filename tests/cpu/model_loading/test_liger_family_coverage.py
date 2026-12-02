@@ -57,10 +57,9 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
-    # No GPU row has compared the kernel with these eager norms, so the spec declares no norm role.
-    "muse_glimmer": {"MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"},
     # It adds `1 + w` in the weight's dtype before the fp32 multiply, where Liger's Gemma mode adds it in fp32: a bf16
-    # weight rounds differently.
+    # weight rounds differently. Measured here, a bf16 weight puts 21% of the elements of one 64-row bf16 block a
+    # bf16 step off (up to 6.25e-2), and `MuseSparkRMSNorm` covers the family's offset-0 norms.
     "muse_spark": {"MuseSparkTextCenteredRMSNorm"},
 }
 
@@ -112,6 +111,13 @@ def _liger_rms_norm_reference(x, weight, eps, offset, casting_mode):
     if casting_mode == "gemma":
         return (normed * (offset + weight.float())).type_as(x)
     return (offset + weight) * normed.to(x.dtype)
+
+
+def _native_rms_norm_reference(x, weight, eps):
+    """``x * rsqrt(mean(x²) + eps)`` in fp32, then the weight in fp32, then the cast back: what torch's fused kernel
+    does for this family, and the weightless half of it where there is no weight at all."""
+    normed = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+    return (normed if weight is None else normed * weight.float()).type_as(x)
 
 
 def test_every_roster_family_resolves_an_applier(subtests):
@@ -177,10 +183,15 @@ def test_no_liger_expressible_norm_is_left_undeclared(spec):
                     norm(x), _liger_rms_norm_reference(x, weight, 1e-5, offset, casting_mode), atol=1e-2
                 ):
                     expressible.add(name)
-    undeclared = expressible - set(spec.rms_norm) - UNDECLARABLE_NORMS.get(spec.model_types[0], set())
+    undeclared = (
+        expressible
+        - set(spec.rms_norm)
+        - set(spec.native_rms_norm)
+        - UNDECLARABLE_NORMS.get(spec.model_types[0], set())
+    )
     assert not undeclared, (
-        f"{spec.model_types[0]}: {sorted(undeclared)} compute a norm LigerRMSNorm expresses but are not "
-        f"declared — they train unfused. Declare them, or record why not in UNDECLARABLE_NORMS."
+        f"{spec.model_types[0]}: {sorted(undeclared)} compute a norm LigerRMSNorm or torch's fused kernel expresses "
+        f"but are not declared — they train unfused. Declare them, or record why not in UNDECLARABLE_NORMS."
     )
 
 
@@ -190,7 +201,7 @@ def test_every_declared_class_exists(subtests):
     for spec in NATIVE_SPECS:
         with subtests.test(spec.model_types[0]):
             module = importlib.import_module(spec.modeling_module)
-            for name in spec.rms_norm + spec.gated_rms_norm + spec.glu_mlp + spec.causal_lm:
+            for name in spec.rms_norm + spec.native_rms_norm + spec.gated_rms_norm + spec.glu_mlp + spec.causal_lm:
                 assert isinstance(getattr(module, name, None), type), (
                     f"{spec.modeling_module} defines no class {name!r}"
                 )
@@ -213,6 +224,29 @@ def test_declared_norms_are_what_the_chosen_liger_variant_computes(spec, dtype):
             f"{name} is not what LigerRMSNorm(offset={spec.rms_norm_offset}, "
             f"casting_mode={spec.rms_norm_casting_mode!r}) computes in {dtype} — the swap would "
             f"change the model"
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("spec", [s for s in NATIVE_SPECS if s.native_rms_norm], ids=lambda s: s.model_types[0])
+def test_declared_native_norms_are_offset_zero_in_the_familys_casting_mode(spec, dtype):
+    """The ``native_rms_norm`` role is offset 0 by construction, so an offset torch's fused kernel drops, or a weight
+    it applies in the wrong order, is what this catches: the class must be the family's own function."""
+    module = importlib.import_module(spec.modeling_module)
+    torch.manual_seed(0)
+    x = torch.randn(3, 5, 16, dtype=dtype)
+    tolerance = 1e-6 if dtype == torch.float32 else 1e-2
+    for name in spec.native_rms_norm:
+        norm = getattr(module, name)(16, 1e-5).to(dtype)
+        weight = getattr(norm, "weight", None)
+        if weight is not None and not getattr(norm, "with_scale", True):
+            pytest.fail(f"{name} carries a weight its forward ignores; the native role would apply it")
+        if weight is not None:
+            weight.data.normal_(std=0.5)
+        reference = _native_rms_norm_reference(x, weight, 1e-5)
+        assert torch.allclose(norm(x), reference, atol=tolerance), (
+            f"{name} is not the offset-0 {spec.rms_norm_casting_mode} norm torch's fused kernel computes in {dtype} "
+            f"— the swap would change the model"
         )
 
 

@@ -154,11 +154,12 @@ def test_the_head_transform_is_the_multiplier_then_the_cap():
     )
 
 
-def test_liger_leaves_the_norms_and_the_rotary_eager_and_fuses_the_dense_mlp_and_the_loss():
-    """Upstream's applier would swap the centered norms, the rotary, the SwiGLU and the tower's LayerNorm, which no GPU
-    row has compared with the eager forward: the family's own spec claims both spellings, leaves the norms and the
-    rotary eager, and takes the dense MLP and the loss. The fused cross-entropy loss folds the logit scale and passes
-    `final_logit_softcapping` into Liger's kernel."""
+def test_liger_fuses_both_norm_roles_and_the_dense_mlp_and_the_loss_and_leaves_the_rotary_eager():
+    """Upstream's applier would swap the centered norms, the rotary, the SwiGLU and the tower's LayerNorm, and its `1 +
+    w` swap is not this family's arithmetic. The family's own spec claims both spellings and takes the norms itself:
+    the four decoder-layer `1 + w` norms through Liger's kernel at `offset=1.0` in the Gemma casting mode, the
+    weightless ones through torch's fused kernel. The rotary stays eager, and the dense MLP and the loss are fused. The
+    fused cross-entropy loss folds the logit scale and passes `final_logit_softcapping` into Liger's kernel."""
     applier = liger_applier("muse_glimmer")
     assert isinstance(applier, LigerApplier) and applier.upstream is None
     assert liger_applier("muse_glimmer_text") is applier
@@ -166,6 +167,7 @@ def test_liger_leaves_the_norms_and_the_rotary_eager_and_fuses_the_dense_mlp_and
         "rope": False,
         "cross_entropy": False,
         "fused_linear_cross_entropy": True,
+        "rms_norm": True,
         "swiglu": True,
         "model": None,
     }

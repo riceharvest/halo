@@ -34,6 +34,11 @@ class LigerFamilySpec:
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
     # also serves weightless norms and is several times cheaper to launch and run.
     rms_norm_kernel: _RmsNormKernel = "liger"
+    # Norm classes served by torch's fused kernel under ``rms_norm_casting_mode`` instead of Liger's, for a family
+    # that needs both: the offset-0 norms, weightless ones included (`with_scale=False` has no weight for Liger's
+    # kernel to multiply), beside a `1 + w` role in ``rms_norm``. The same rules apply: exactly
+    # `(offset + w) * x * rsqrt(mean(x²) + eps)` at offset 0, fp32 statistics and weight multiply.
+    native_rms_norm: tuple[str, ...] = ()
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
     gated_rms_norm: tuple[str, ...] = ()
@@ -70,7 +75,8 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm) - set(self.remote_classes)
+            set(self.rms_norm + self.native_rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm)
+            - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
             raise ValueError(
@@ -95,6 +101,12 @@ class LigerFamilySpec:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
                 f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
+            )
+        both = sorted(set(self.native_rms_norm) & set(self.rms_norm))
+        if both:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} lists {both} in both rms_norm and native_rms_norm; "
+                f"one class takes one kernel"
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
@@ -271,15 +283,27 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("geglu", "rms_norm"),
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
-    # LayerNorm, and no GPU row has compared its swap of those norms or that rotary with the eager forward, so this
-    # spec, which replaces it, leaves both eager. Besides the loss it takes the dense MLP: `MuseGlimmerTextMLP` is
-    # `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/`down_proj`, and the release's `silu` resolves to the
-    # toolkit's fused combine, where any other activation keeps the eager multiply. The fused loss contracts the head
-    # through Liger's kernel with `final_logit_softcapping`: the composite's own head scales and softcaps, and the
-    # fused loss folds the logit scale and passes the softcap into the kernel.
+    # LayerNorm, and its `1 + w` swap is not this family's: `MuseGlimmerTextCenteredRMSNorm` adds the offset to the
+    # fp32 weight, Gemma's mode, so the spec declares both norm roles itself and withholds neither from upstream (it
+    # runs no applier here) — the rotary stays eager, as does the tower's LayerNorm.
+    #   * `MuseGlimmerTextCenteredRMSNorm`, the four decoder-layer norms, is `(1 + w) * x.float() * rsqrt(mean(x²) +
+    #     eps)` with `eps` 1e-5 on the input and pre-FFN norms and 1e-8 on the post-attention and post-FFN ones: read
+    #     per instance, so LigerRMSNorm(offset 1.0, casting_mode "gemma") reproduces it exactly, which
+    #     `tests/cpu/model_loading/test_liger_family_coverage.py` checks bit for bit.
+    #   * `MuseGlimmerRMSNorm`, the weightless norm over each Q and K head and the final one, is offset 0 and runs
+    #     through torch's fused kernel, as Muse Spark's does: Liger's has no weightless form.
+    # Besides the loss it takes the dense MLP: `MuseGlimmerTextMLP` is `down(act(gate(x)) * up(x))` over
+    # `gate_proj`/`up_proj`/`down_proj`, and the release's `silu` resolves to the toolkit's fused combine, where any
+    # other activation keeps the eager multiply. The fused loss contracts the head through Liger's kernel with
+    # `final_logit_softcapping`: the composite's own head scales and softcaps, and the fused loss folds the logit
+    # scale and passes the softcap into the kernel.
     LigerFamilySpec(
         model_types=("muse_glimmer", "muse_glimmer_text"),
         modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        rms_norm=("MuseGlimmerTextCenteredRMSNorm",),
+        rms_norm_casting_mode="gemma",
+        rms_norm_offset=1.0,
+        native_rms_norm=("MuseGlimmerRMSNorm",),
         glu_mlp=("MuseGlimmerTextMLP",),
         causal_lm=("MuseGlimmerForConditionalGeneration",),
         flce_default=True,

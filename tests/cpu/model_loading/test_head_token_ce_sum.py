@@ -95,5 +95,23 @@ def test_the_fused_kernel_runs_on_a_gpu_tensor_and_leaves_a_frozen_head_out(mode
     assert len(seen) == 2
 
 
+def test_ligers_fused_loss_allocates_no_weight_gradient_for_a_detached_weight():
+    """Liger's fp32 ``grad_weight`` is 5.4 GB at Muse Glimmer's 202,048 x 6,656 head, beside the backward's own weight
+    projection, and it allocates that only where the weight requires a gradient. A frozen head's weight does not, which
+    is why every fused-head call site here hands over a detached one (``frozen_head`` above, and the frozen
+    ``lm_head.weight`` a LoRA run already has). A Liger bump that allocates unconditionally must fail this."""
+    import inspect  # noqa: PLC0415 - reads the installed kernel, as the contract this test pins
+
+    import liger_kernel.ops.fused_linear_cross_entropy as liger_flce  # noqa: PLC0415
+
+    source = inspect.getsource(liger_flce)
+    assert "weight_needs_grad = weight.requires_grad" in source, (
+        "Liger's fused loss no longer keys the weight gradient on the weight's requires_grad"
+    )
+    allocations = [line.strip() for line in source.splitlines() if "grad_weight = torch.zeros_like" in line]
+    assert allocations, "Liger's fused loss allocates grad_weight somewhere this test cannot see"
+    assert all("if weight_needs_grad else None" in line for line in allocations), allocations
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -12,7 +12,7 @@ import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
-from halo.kernels.jit_cache import pin_liger_impls
+from halo.kernels.jit_cache import admit_sm100_fused_linear_cross_entropy, pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -213,6 +213,11 @@ def sanitize_liger_config(
     import, as a model passed to the trainer reaches only the second site, where HF Trainer calls upstream's applier
     itself."""
     pin_liger_impls()
+    if admit_sm100_fused_linear_cross_entropy() and is_global_main_process():
+        logger.info(
+            "Liger's SM100 fused linear cross-entropy now admits Blackwell's 10.x, the B300 included; it compiles on "
+            "first use, so warm it before the first step."
+        )
     ensure_folded_output_classes()
     forced_off = liger_parallelism_overrides(
         has_ep_wrapped_experts=liger_ep_disables_fused_glu(needs_ep_layers, model_config),

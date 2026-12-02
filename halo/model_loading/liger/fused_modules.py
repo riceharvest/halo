@@ -124,6 +124,12 @@ def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 
+def _native_rms_norm_classes(spec: LigerFamilySpec) -> tuple[str, ...]:
+    """The classes torch's fused kernel serves: the spec's own ``native_rms_norm`` role, and ``rms_norm`` itself where
+    the family's kernel is native."""
+    return spec.native_rms_norm + (spec.rms_norm if spec.rms_norm_kernel == "native" else ())
+
+
 def _bridge_gated_norm(module: nn.Module) -> None:
     """Give a gated-norm module the ``eps`` and ``bias`` spellings ``fla``'s forward reads, or raise."""
     name = type(module).__name__
@@ -190,16 +196,20 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
 
-    if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm):
+    if flags.get("rms_norm") and (spec.rms_norm or spec.native_rms_norm or spec.gated_rms_norm):
         for name in spec.rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
                 setattr(module, name, _rms_norm_class(original, spec))
+        for name in spec.native_rms_norm:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
+                setattr(module, name, _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode))
         for name in spec.gated_rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
-        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
+        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.native_rms_norm + spec.gated_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
@@ -232,10 +242,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     """Apply the same roles to a built model, matched by class name. Every module binding survives
     ``torch.save``/``torch.load``; the fused-loss head's does not."""
     if flags.get("rms_norm"):
+        native_names = _native_rms_norm_classes(spec)
         for module in model.modules():
             name = type(module).__name__
-            if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+            if name in spec.rms_norm or name in spec.native_rms_norm:
+                if name in native_names:
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
