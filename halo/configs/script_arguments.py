@@ -276,8 +276,8 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "Freeze the parameters whose full names match these fnmatch patterns, applied after unfreezing."
         },
     )
-    gradient_checkpointing_plan: Literal["off", "auto"] = field(
-        default="off",
+    gradient_checkpointing_plan: Literal["off", "auto", "adaptive"] = field(
+        default="adaptive",
         metadata={
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "

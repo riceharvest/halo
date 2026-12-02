@@ -383,7 +383,6 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
-    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -401,7 +400,6 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
-        {"looped_layers": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -678,11 +676,12 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
+    assert refusal_reasons(looped) == [] and looped.looped_layers
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -867,13 +866,16 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "adaptive": False}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "adaptive": False}
+        args.gradient_checkpointing_plan = "adaptive"
+        configure_balancing_and_build_callbacks(args, "config", "model", context, packed_rows=True)
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": False, "adaptive": True}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
-        assert build.call_count == 2
+        assert build.call_count == 3
 
 
 class _Stop(Exception):
