@@ -8,7 +8,9 @@ update this file in the same commit as the manifest, and state no number here th
 - Track: opt-nemotron
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): nemotron-3.5-lightning-sft-ep8
+- Reference rows (optimization tracks): `nemotron-3.5-lightning-sft-ep8`, the row `run.command` names, and
+  `nemotron-3.5-lightning-sft-lora-ep8`. Both run the same `_grouped_chunk_scan` over the same release weights and
+  neither change moves the scan's numbers, so either row measures this work. Neither row is measured yet.
 - Best-use tracks: none
 - Team lead: <!-- @github-handle, to be filled by the participant -->
 - Branch of the public fork that holds the final code: opt-nemotron
@@ -20,8 +22,10 @@ Four changes under `halo/`, each of them in a code path the base commit already 
 1. **Head-first batched-GEMM Mamba-2 chunk scan** (`halo/models/families/nemotron_h.py`, `_grouped_chunk_scan`).
    Head and group axes now come before the chunk position, so every state contraction is a direct batched matmul.
    Upstream's `G.repeat_interleave(heads_per_group, dim=-1)`, its `L.permute` and einsum's internal transposes are
-   gone; the base holds both of those intermediate tensors live while it builds their product, which is 512 MiB more
-   per Mamba layer at 4k tokens on the 64-head, 256-chunk layer this model has.
+   gone. Each of those two intermediates is `heads * state * 4` bytes a position, 256 MiB per Mamba layer at 8k tokens
+   and 512 MiB at 16k, and the base holds both live while it builds their product. Geometry read from the release's
+   own `config.json`: 64 `mamba_num_heads`, `mamba_head_dim` 64, `n_groups` 8, `ssm_state_size` 128, `chunk_size` 128,
+   across 23 Mamba-2 layers of 52.
 2. **Copy-free document batches** (`_scan_documents`, `_unpadded_batch`, `_padded_stack`). A packed row's documents
    are scanned where they sit: a batch of one document is `unsqueeze(0)` rather than a stack, and a row of equal-width
    documents is one batched pass over the row's own storage instead of a stack of every document plus an unscatter
@@ -43,8 +47,8 @@ tokens sit inside a tile changes, and the scatter back is exact.
 The judged points are not measured yet. `run.command`, `result`, `run.hardware`, `run.minutes` and the sequence-length
 sweep are empty in `submission.yaml`, and nothing below stands in for them.
 
-What is measured, on CPU, against this branch's base commit `3a2f14ed` in the same job, medians of three runs on the
-model's own Mamba-2 layer (64 heads, head_dim 64, 8 groups, state 128, chunk 256):
+What is measured, on CPU, against this branch's base commit `db5cca3f` in the same job, medians of three runs on the
+model's own Mamba-2 layer (64 heads, head_dim 64, 8 groups, state 128, chunk 128):
 
 - The head-first scan equals the base commit's scan bitwise (`torch.equal`, max absolute difference `0.000e+00`) at
   1k and at 4k tokens, forward and backward, and is 1.37x and 1.29x faster there.
@@ -65,8 +69,9 @@ report` prints the block that fills `result`. GPUs: 8, one node. Hardware and mi
 
 ## What it builds on
 
-Nothing beyond the base commit's own Mamba-2 chunk scan, its `moe_route_sort` kernel and Halo's benchmark kit.
-`builds_on` is empty.
+`huggingface/transformers#48978`, whose Mamba-2 SSD chunk scan is the algebra the base commit's
+`halo/kernels/mamba2_ssd.py` and this branch's head-first rewrite both compute. Nothing else: the base commit's own
+`moe_route_sort` kernel and Halo's benchmark kit are Halo's, not anyone else's.
 
 ## Limits
 

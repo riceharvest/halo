@@ -404,6 +404,13 @@ def test_the_fused_kernels_are_triton_jitted_functions_of_the_module():
         "_chunk_states_kernel",
         "_state_scan_kernel",
         "_output_kernel",
+        "_start_grad_kernel",
+        "_state_scan_backward_kernel",
+        "_output_backward_kernel",
+        "_chunk_backward_kernel",
+        "_c_grad_kernel",
+        "_b_grad_kernel",
+        "_position_backward_kernel",
     ):
         assert any("triton.jit" in decorator for decorator in decorated[name]), name
     assert not any("triton.jit" in decorator for decorator in decorated["chunk_scan"])
@@ -414,8 +421,10 @@ def test_the_gate_refuses_the_fused_scan_with_its_knob_off(monkeypatch):
     assert _reason() == "HALO_MAMBA2_SSD_TRITON is off"
 
 
-def test_the_gate_refuses_the_fused_scan_with_no_cuda_device_behind_the_name(fused_knob):
-    """The caller names a CUDA device and this machine has none: the knob cannot open the path on its word alone."""
+def test_the_gate_refuses_the_fused_scan_with_no_cuda_device_behind_the_name(fused_knob, monkeypatch):
+    """The caller names a CUDA device and this machine has none: the knob cannot open the path on its word alone. The
+    absence is stated rather than left to the host, so a machine with a card runs this too."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert _reason() == "the fused scan needs a CUDA device, got cuda"
 
 
@@ -430,8 +439,6 @@ def test_the_gate_opens_for_a_warmed_cuda_layout(fused_knob, cuda_present, warme
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
-        ({"hidden_states": _stub(torch.bfloat16, (1, 256, 128, 64), requires_grad=True)}, "no backward"),
-        ({"dt": _stub(torch.float32, (1, 256, 128), requires_grad=True)}, "no backward"),
         ({"chunk_size": 96}, "power-of-two chunk_size"),
         ({"chunk_size": 256}, "power-of-two chunk_size"),
         ({"hidden_states": _stub(torch.bfloat16, (1, 256, 128, 24))}, "power-of-two head_dim"),
@@ -442,8 +449,6 @@ def test_the_gate_opens_for_a_warmed_cuda_layout(fused_knob, cuda_present, warme
         ({"dt": _stub(torch.bfloat16, (1, 256, 128))}, "fp32 dt, A, B, C"),
     ],
     ids=[
-        "hidden_needs_grad",
-        "dt_needs_grad",
         "chunk_not_power_of_two",
         "chunk_too_wide",
         "head_dim_not_power_of_two",
@@ -476,9 +481,8 @@ def test_the_dispatcher_reaches_the_launcher_only_through_an_open_gate(fused_kno
     """A warmed layout on a CUDA device is the one call the kernel path serves; it is stubbed here, as this machine
     cannot run it."""
     calls = []
-    monkeypatch.setattr(
-        mamba2_ssd_triton, "_launch", lambda *args: calls.append(args) or (torch.zeros(1), torch.zeros(1))
-    )
+    held = mamba2_ssd_triton._Forward(*(torch.zeros(1) for _ in mamba2_ssd_triton._Forward._fields))
+    monkeypatch.setattr(mamba2_ssd_triton, "_launch", lambda *args: calls.append(args) or held)
     call = _fused_call()
     output = mamba2_ssd_triton.chunk_scan(
         call.hidden_states, call.dt, call.A, call.B, call.C, call.chunk_size, D=call.D, dt_bias=call.dt_bias
