@@ -34,8 +34,8 @@ class LaunchConfig(NamedTuple):
 # One forward program holds ``CHUNKS`` fp32 accumulators of ``rows x rows / CHUNKS``: 128 KiB at ``rows=64``, which is
 # tensor memory on SM10 and half of a register file anywhere else, hence the narrower default. Chosen by that budget,
 # not by a measurement; a sweep at Gemma 4's shapes is what these tiles still owe.
-LAUNCH_CONFIGS = {10: LaunchConfig(64, 64, 8, 2)}
-DEFAULT_LAUNCH_CONFIG = LaunchConfig(32, 32, 8, 2)
+LAUNCH_CONFIGS = {10: LaunchConfig(64, 32, 4, 1)}
+DEFAULT_LAUNCH_CONFIG = LaunchConfig(32, 32, 4, 1)
 
 # (dtype, device, head dim, chunk, group, rows, keys, warps, stages, masked) of every binary compiled or warmed.
 _compiled_variants: set[tuple] = set()
