@@ -31,7 +31,7 @@ track: "opt-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused softcap cross-entropy for Muse Glimmer & Muse Spark, SM100 256-slot tiles, adaptive gradient checkpointing"
+title: "Fused softcap cross-entropy for Muse Glimmer & Muse Spark, a Liger chunk budget for a wide head, SM100 256-slot tiles, adaptive gradient checkpointing"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >
@@ -48,10 +48,21 @@ description: >
   so frozen LoRA MoE experts do not pin permuted activations for wgrad, and wired per-layer greedy
   adaptive gradient checkpointing into the trainer.
 
+  The fused path also handed Liger its default chunk_mem_const of 1, which is a memory floor rather
+  than a size: it splits one step into cdiv(V, H) chunks at any sequence length, 32 on Glimmer's
+  202,048 x 4096 head, and every chunk re-reads the whole head weight and its fp32 gradient, so the
+  head's traffic does not fall as the row gets longer. We resolve the constant from Halo's own logits
+  budget instead: fused_logit_chunk_rows is the bytes the chunked fallback already holds (one plane in
+  the input dtype, four times the rows), and resolve_chunk_mem_const binary-searches the largest
+  constant whose chunk stays inside it, keeping Liger's own floor where that floor is already wider.
+  Glimmer's head is then read once at 1k and 2k and in the widest chunk under that 1 GiB at 4k through
+  32k, 2, 4, 8 and 16 times. The per-row loss and its input gradient do not move with the chunk count;
+  only the number of fp32 accumulation steps into the weight gradient changes, toward the fp32 truth.
+
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "3a2f14edf675a35eb8330a781918df6909521524"
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -172,11 +183,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "run.command measures the 30B checkpoint itself, at one packed 16384-token row, batch 1, for eight steps; the numbers in result.points come from scripts/benchmarks/opt_meta_bench.py on a scaled 16-layer Muse Glimmer in the release layout, a file base_commit does not carry, so a rerun of run.command prints the 30B's own step time and peak memory and not the table's."
-limitations: "Measured on B200 at batch 1 only; Muse Spark has no measured point. The largest-batch points and the 1k, 2k and 4k points of sft-step-time are missing from result.points. The adaptive checkpointing plan and the 256-slot route-sort tile are in the branch but this benchmark builds its own model with full checkpointing and runs no MoE routing, so it measures the fused loss alone and claims no adaptive-GC or tile number. The 256-slot tile is not gated on the architecture, and Hopper is untested. The fused arm needs CUDA: on CPU the unfused loss stays. The win scales with vocabulary and sequence length. The benchmark model is a scaled Muse Glimmer in the release layout, not the 30B checkpoint."     # free form: where it does not help, what it costs, what you did not test
+notes: "run.command measures the 30B checkpoint itself, at one packed 16384-token row, batch 1, for eight steps; the numbers in result.points come from scripts/benchmarks/opt_meta_bench.py on a scaled 16-layer Muse Glimmer in the release layout, a file base_commit does not carry, so a rerun of run.command prints the 30B's own step time and peak memory and not the table's. extra.reference_row names the row whose launch shape this is: one GPU, the Muse Glimmer LoRA recipe, a 202,048-row head. It is not a compare.py run, and the recorded points are opt_meta_bench's, as limitations says."
+limitations: "Measured on B200 at batch 1 only; Muse Spark has no measured point. The largest-batch points and the 1k, 2k and 4k points of sft-step-time are missing from result.points. Those three points were measured before the Liger chunk budget landed, whose transient logits plane is wider than the older narrow chunk: at 8k, 16k and 32k it grows from about 0.1, 0.2 and 0.4 GiB to 0.75 GiB, inside the 1 GiB the chunked fallback already holds, so the peak allocated at those points may read up to about 0.7 GiB higher than recorded. The pass counts the budget buys (1, 1, 2, 4, 8, 16 at 1k..32k) are arithmetic over Liger's own sizing and pinned by tests/cpu/model_loading/test_liger_flce_chunk_budget.py; the step time they save is not measured here. The adaptive checkpointing plan and the 256-slot route-sort tile are in the branch but this benchmark builds its own model with full checkpointing and runs no MoE routing, so it measures the fused loss alone and claims no adaptive-GC or tile number. The 256-slot tile is not gated on the architecture, and Hopper is untested. The fused arm needs CUDA: on CPU the unfused loss stays. The win scales with vocabulary and sequence length. The benchmark model is a scaled Muse Glimmer in the release layout, not the 30B checkpoint."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
 extra:
   model: "meta-models/Muse-Glimmer-30B"
   model_moe: "unsloth/Muse-Spark-Open-816B-A42B"
+  reference_row: "muse-glimmer-30b-sft-lora-1gpu"

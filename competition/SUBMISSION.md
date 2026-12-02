@@ -8,8 +8,10 @@ update this file in the same commit as the manifest, and state no number here th
 - Track: opt-meta
 - Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): none. The kit at `base_commit` has no row for a Meta model, so this is a
-  benchmark of our own, `scripts/benchmarks/opt_meta_bench.py`, as sections 2 and 3 of the manifest describe.
+- Reference row (optimization tracks): `muse-glimmer-30b-sft-lora-1gpu`, the kit's one-GPU Muse Glimmer LoRA row,
+  which `base_commit` carries. It names the shape `run.command` launches and the head the change targets; the
+  recorded points are still `scripts/benchmarks/opt_meta_bench.py`'s, as section 2 and 3 of the manifest say, so this
+  is not a `compare.py` measurement.
 - Best-use tracks: none
 - Team lead: @riceharvest
 - Branch of the public fork that holds the final code: opt-meta
@@ -20,11 +22,17 @@ Muse Glimmer (30B, 202k vocabulary) and Muse Spark both apply `final_logit_softc
 Halo's fused linear cross-entropy already carries that softcap inside Liger's kernel, but the fused-loss forward
 refused every softcapped model, so each Muse SFT step materialized the whole `[B*S, vocab]` logits plane. The
 refusal is gone, the fused loss passes the softcap through to the kernel and slices the head weight for
-vocabulary cuts, and both Muse family specs default to the fused path. Two smaller changes ride along: the
-`moe_route_sort` block tile drops from 1024 to 256 slots, which fills all 148 SMs on Blackwell and cuts the
-per-block bitonic sort's register pressure by 4x, and Halo's per-layer greedy adaptive gradient-checkpointing
-plan is now wired to the trainer's `gradient_checkpointing_plan`, so a step that fits its memory budget leaves
-its cheapest layers un-checkpointed instead of recomputing every one.
+vocabulary cuts, and both Muse family specs default to the fused path. Fused, though, Liger still divided every step
+into `cdiv(V, H)` chunks whatever the row length, because its `chunk_mem_const` default of 1 is a memory floor rather
+than a size: 32 passes over Glimmer's 202,048 × 4096 head at 1k and at 32k alike, each re-reading the whole weight and
+its fp32 gradient. Halo now resolves that constant from its own logits budget, `fused_logit_chunk_rows` (the bytes the
+chunked fallback already holds, one plane in the input dtype, so four times the rows) and `resolve_chunk_mem_const`,
+which binary-searches the largest constant whose chunk stays inside it and keeps Liger's floor where that floor is
+already wider. The head is read once at 1k and 2k and 2, 4, 8 and 16 times at 4k, 8k, 16k and 32k. Two smaller changes
+ride along: the `moe_route_sort` block tile drops from 1024 to 256 slots, which fills all 148 SMs on Blackwell and cuts
+the per-block bitonic sort's register pressure by 4x, and Halo's per-layer greedy adaptive gradient-checkpointing plan
+is now wired to the trainer's `gradient_checkpointing_plan`, so a step that fits its memory budget leaves its cheapest
+layers un-checkpointed instead of recomputing every one.
 
 ## Result
 
@@ -77,6 +85,13 @@ reused work from another submission.
 - This manifest holds batch-1 points at 8k, 16k and 32k, measured on the scaled model. `run.command` reruns one of
   them, 16k, on the 30B checkpoint, and the largest-batch shapes are missing entirely, where `sft-step-time` asks
   for 1k, 2k, 4k, 8k, 16k and 32k at batch 1 and at the largest batch that fits.
+- The three points above were measured before the Liger chunk budget landed, and the budget's transient logits plane
+  is wider than the older narrow chunk: 0.75 GiB at the widest chunk against roughly 0.1, 0.2 and 0.4 GiB at 8k, 16k
+  and 32k. That plane sits inside the 1 GiB the chunked fallback already holds, but the peaks recorded here may read
+  up to about 0.7 GiB higher on this branch.
+- The pass counts the budget buys (1, 1, 2, 4, 8, 16 at 1k to 32k) are arithmetic over Liger's own chunk sizing, and
+  `tests/cpu/model_loading/test_liger_flce_chunk_budget.py` pins them at both the Glimmer and the Gemma head. The step
+  time they save is not measured here; this host has no GPU.
 - Measured on B200 only, at batch 1, in bf16. Muse Spark has no measured point; it gets the same fused path but
   the saving there is the logits plane of an 816B-parameter MoE, which we did not run.
 - The adaptive checkpointing plan and the 256-slot route-sort tile are part of the branch but are not in these
