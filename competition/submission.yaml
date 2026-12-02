@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Optimize Nemotron 3.5 Lightning SFT: zero-copy batched-GEMM Mamba scan, per-layer adaptive GC, and SM100 256-slot MoE sort"
+title: "Optimize Nemotron 3.5 Lightning SFT: head-first batched-GEMM Mamba scan with copy-free document batches, per-layer adaptive GC, and SM100 256-slot MoE sort"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Eliminates G.repeat_interleave, L.permute, and einsum transpose copies in Nemotron-H's grouped Mamba-2 chunk scan via head-first batched matmul; enables per-layer greedy adaptive gradient checkpointing; tunes SM100 moe_route_sort to 256-slot tiles; and avoids saving unneeded grouped_mm backward operands."
+description: "Head-first batched matmul removes G.repeat_interleave, L.permute and einsum transpose copies from Nemotron-H's grouped Mamba-2 chunk scan, and a packed row's documents are scanned where they sit instead of through a per-batch stack and an unscatter cat; per-layer greedy adaptive gradient checkpointing; SM100 moe_route_sort at 256-slot tiles; and unneeded grouped_mm backward operands are no longer saved."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -157,8 +157,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "CPU-measured so far, against base_commit's own scan in the same job, medians of three runs on the model's Mamba-2 layer (64 heads, head_dim 64, 8 groups, state 128, chunk 256): the head-first scan is bitwise equal (torch.equal, max absolute difference 0.000e+00) at 1k and 4k tokens, forward and backward, and 1.37x / 1.29x faster there; it holds 512 MiB fewer intermediate copies per Mamba layer at 4k. The copy-free document batches are bitwise equal to the stack-and-unscatter path on eight row layouts, gradients included. No GPU step-time point has been measured yet."  # free form: anything else the judges should know
+limitations: "Measured on CPU only so far: the judged GPU sweep (sequence lengths 1k to 32k at batch 1 and at the largest batch that fits) has not run, so result is empty and this submission cannot be judged on it yet. The copy-free document batches apply to rows holding several documents (packing or padding-free); a run with one document per row sees only the scan change. The 256-slot moe_route_sort is tuned for Blackwell's 148 SMs and is a smaller win on Hopper, where it was not measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

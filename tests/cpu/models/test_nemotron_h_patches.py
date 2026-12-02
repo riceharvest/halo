@@ -250,8 +250,8 @@ def test_documents_share_a_scan_only_within_the_padded_area(lengths, batches):
 
 def test_every_input_reaches_its_documents_through_one_split():
     """One slice per document would zero-fill the whole row per document in the backward, quadratic on a short-document
-    row; a split's backward joins them at once."""
-    lengths = (4,) * 16
+    row; a split's backward joins them at once. Widths differ, as an equal-width row needs no split at all."""
+    lengths = (4,) * 15 + (5,)
     inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
     out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
     seen, stack, names = set(), [out.grad_fn], []
@@ -263,6 +263,53 @@ def test_every_input_reaches_its_documents_through_one_split():
         names.append(type(node).__name__)
         stack.extend(next_node for next_node, _ in node.next_functions)
     assert names.count("SplitWithSizesBackward0") == len(inputs)
+
+
+def _scan_batches(monkeypatch) -> list[tuple]:
+    """Every tensor tuple the scan body is handed, in the order it is handed them."""
+    calls = []
+    scanning = nemotron_h._grouped_chunk_scan
+
+    def recording(*args, **kwargs):
+        calls.append(args)
+        return scanning(*args, **kwargs)
+
+    monkeypatch.setattr(nemotron_h, "_grouped_chunk_scan", recording)
+    return calls
+
+
+def _every_call_reads(inputs: dict, call: tuple) -> None:
+    """The four tensors a scan call reads, in its own order, each still in the storage the caller passed."""
+    for batched, name in zip((call[0], call[1], call[3], call[4]), ("hidden_states", "dt", "B", "C"), strict=True):
+        assert batched.untyped_storage().data_ptr() == inputs[name].untyped_storage().data_ptr(), name
+
+
+def test_a_batch_of_one_document_is_scanned_where_it_sits(monkeypatch):
+    """A lone document is its own batch: the scan reads the row's storage, which a stack would have copied, and the
+    copy it skips moves no bit."""
+    lengths = (20, 10, 5, 2, 1)  # no pair fits _MAX_PADDED_AREA, so every document is a batch of one
+    inputs = _scan_inputs(1, sum(lengths))
+    calls = _scan_batches(monkeypatch)
+    scanned = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
+    assert len(calls) == len(lengths)
+    for call in calls:
+        _every_call_reads(inputs, call)
+    monkeypatch.setattr(nemotron_h, "_padded_stack", lambda pieces: torch.stack(pieces))
+    assert torch.equal(scanned, nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths)))
+
+
+def test_a_row_of_equal_widths_is_scanned_as_one_batch(monkeypatch):
+    """Documents of one width abut in the row's storage, so one batch reads the rows where they sit and its rows land
+    back on them: no stack of the documents, no cat of their outputs, and no bit moved."""
+    lengths = (6,) * 8
+    inputs = _scan_inputs(1, sum(lengths))
+    calls = _scan_batches(monkeypatch)
+    scanned = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
+    assert len(calls) == 1
+    assert tuple(calls[0][0].shape) == (len(lengths), lengths[0], _HEADS, _HEAD_DIM)
+    _every_call_reads(inputs, calls[0])
+    monkeypatch.setattr(nemotron_h, "_unpadded_batch", lambda *_args: None)
+    assert torch.equal(scanned, nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths)))
 
 
 def test_a_cached_row_of_documents_is_refused():

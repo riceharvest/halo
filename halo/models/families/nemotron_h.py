@@ -152,6 +152,10 @@ def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...
 
 
 def _padded_stack(pieces: list[torch.Tensor]) -> torch.Tensor:
+    """A batch's documents as one tensor. A batch of one document already has the batch's shape, so the scan reads it
+    where it sits instead of through a stack's copy of it, and no pad is possible."""
+    if len(pieces) == 1:
+        return pieces[0].unsqueeze(0)
     longest = pieces[0].shape[0]
     return torch.stack(
         [
@@ -163,10 +167,26 @@ def _padded_stack(pieces: list[torch.Tensor]) -> torch.Tensor:
     )
 
 
+def _unpadded_batch(layout: _RowLayout, lengths: list[int]) -> int | None:
+    """The width of the one batch that holds every document, when every document has that width: documents of one
+    width abut in the row's storage, so such a batch is the rows read as a batch and need no gather at all. ``None``
+    when a batch pads a document to its width."""
+    if len(layout.batches) == 1 and min(lengths) == max(lengths):
+        return lengths[0]
+    return None
+
+
 def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_arguments) -> torch.Tensor:
     """Each document alone from a zero state, chunks counted from its first token, whichever row and batch it takes."""
     pieces = [_split_documents(tensor, layout.lengths_per_row) for tensor in (hidden_states, dt, B, C)]
     lengths = [length for row in layout.lengths_per_row for length in row]
+    width = _unpadded_batch(layout, lengths)
+    if width is not None:
+        # The batch and the rows are one storage in one order, so a single pass replaces a stack of every document and
+        # an unscatter of its output. The split above stays: it is what refuses rows the documents do not cover.
+        hidden, dt, B, C = (tensor.reshape(-1, width, *tensor.shape[2:]) for tensor in (hidden_states, dt, B, C))
+        scanned, _ = _grouped_chunk_scan(hidden, dt, A, B, C, **scan_arguments)
+        return scanned.reshape(hidden_states.shape)
     outputs: list[torch.Tensor | None] = [None] * len(lengths)
     for batch in layout.batches:
         hidden_batch, dt_batch, b_batch, c_batch = (_padded_stack([part[i] for i in batch]) for part in pieces)
