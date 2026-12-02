@@ -158,7 +158,7 @@ def main():
 
     print(f"# {'seq_len':>8s}  {'step_ms':>10s}  {'peak_mem_mib':>14s}  {'loss':>12s}")
     for seq_len in seq_lengths:
-        generator = torch.Generator().manual_seed(1234)
+        generator = torch.Generator(device="cuda").manual_seed(1234)
         vocab = TEXT_CONFIG["vocab_size"]
         input_ids = torch.randint(0, vocab, (args.batch_size, seq_len), generator=generator, device="cuda")
         labels = input_ids.clone()
