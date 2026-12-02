@@ -9,9 +9,11 @@ import torch
 from transformers import Cohere2Config, Cohere2ForCausalLM, NemotronHConfig, NemotronHForCausalLM
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.cohere2_moe import Cohere2MoeConfig, Cohere2MoeForCausalLM
+from transformers.models.gemma4 import Gemma4ForCausalLM, Gemma4TextConfig
 from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
 
-from halo.model_loading.liger import cross_entropy
+from halo.model_loading.liger import cross_entropy, dispatch
+from halo.model_loading.liger.applier import LigerApplier
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -79,8 +81,6 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
 
 def test_fused_loss_supports_a_softcapped_head(monkeypatch):
     """The fused loss passes ``final_logit_softcapping`` into LigerForCausalLMLoss and matches the native head."""
-    from transformers.models.gemma4 import Gemma4ForCausalLM, Gemma4TextConfig
-
     torch.manual_seed(0)
     cfg = Gemma4TextConfig(
         vocab_size=64,
@@ -109,9 +109,6 @@ def test_fused_loss_supports_a_softcapped_head(monkeypatch):
 def test_gemma4_wrapper_enables_fused_softcap_loss_via_dispatch(monkeypatch):
     """``Gemma4ForConditionalGeneration`` (``model_type='gemma4'``) is listed in ``causal_lm`` with
     ``wrapper_causal_lm=True``, so Liger dispatch enables fused softcap CE instead of forcing it off."""
-    from halo.model_loading.liger import dispatch
-    from halo.model_loading.liger.applier import LigerApplier
-
     text_cfg = types.SimpleNamespace(model_type="gemma4_text")
     wrapper_cfg = types.SimpleNamespace(model_type="gemma4", text_config=text_cfg, get_text_config=lambda: text_cfg)
     calls: list[dict] = []

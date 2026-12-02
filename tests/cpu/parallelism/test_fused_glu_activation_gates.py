@@ -2,6 +2,7 @@
 """Fused-GLU gates accept what real checkpoints carry: ``ACT2FN`` instances, not ``nn.SiLU``/``nn.GELU``.
 A gate against torch classes degrades every run to the eager combine while stubbed parity tests stay green."""
 
+import copy
 from functools import partial
 
 import pytest
@@ -10,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
-from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
+from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts, Gemma4TextMLP
 from transformers.models.mistral4.configuration_mistral4 import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4Experts
 
@@ -20,7 +21,10 @@ from halo.distributed.expert_parallel.families.roster import ep_layer_classes
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.kernels import fused_glu
+from halo.kernels import grouped_mm as gmm_mod
 from halo.kernels.fused_glu import GluCombine, is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.fused_modules import _can_pack_gate_up, apply_fused_modules_to_model
 from tests.common.parallelism import single_process_ep_config
 
 E, K, H, M = 4, 2, 8, 16
@@ -185,8 +189,6 @@ def test_gptoss_glu_combine_name_follows_the_switch(monkeypatch):
 
 
 def _real_gemma4_mlp() -> nn.Module:
-    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextMLP
-
     config = Gemma4TextConfig(
         vocab_size=64,
         hidden_size=H,
@@ -206,11 +208,6 @@ def _real_gemma4_mlp() -> nn.Module:
 def test_gemma4_dense_mlp_packed_geglu_matches_eager_forward_and_backward(dtype, monkeypatch):
     """``Gemma4TextMLP`` patched via Liger uses packed ``[gate | up]`` linear + ``GluCombine.gelu_tanh().packed``,
     preserving parameter names and matching the unpatched forward and backward."""
-    import copy
-
-    from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-    from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
-
     ref_mlp = _real_gemma4_mlp().to(dtype)
     fused_mlp = copy.deepcopy(ref_mlp)
     spec = next(s for s in LIGER_FAMILY_SPECS if "gemma4_text" in s.model_types)
@@ -247,11 +244,6 @@ def test_gemma4_dense_mlp_packed_geglu_matches_eager_forward_and_backward(dtype,
 
 def test_gemma4_dense_mlp_packed_geglu_autocast_fp32_master_weights():
     """Under CPU bf16 autocast with fp32 weights, gradients return in fp32 and match eager ``F.linear``."""
-    import copy
-
-    from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-    from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
-
     ref_mlp = _real_gemma4_mlp().float()
     fused_mlp = copy.deepcopy(ref_mlp)
     spec = next(s for s in LIGER_FAMILY_SPECS if "gemma4_text" in s.model_types)
@@ -279,9 +271,6 @@ def test_gemma4_dense_mlp_packed_geglu_autocast_fp32_master_weights():
 def test_packed_gate_up_linear_fallbacks_and_partial_grads(monkeypatch):
     """Non-plain linears (hooks, bias, wrapped PEFT modules) and ``HALO_PACKED_GLU_LINEAR=0`` fall back cleanly,
     and partial ``requires_grad`` combinations compute exact gradients."""
-    from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-    from halo.model_loading.liger.fused_modules import _can_pack_gate_up, apply_fused_modules_to_model
-
     mlp = _real_gemma4_mlp()
     spec = next(s for s in LIGER_FAMILY_SPECS if "gemma4_text" in s.model_types)
     apply_fused_modules_to_model(mlp, spec, {"geglu": True})
@@ -327,8 +316,6 @@ def test_packed_gate_up_linear_fallbacks_and_partial_grads(monkeypatch):
 
 def test_grouped_mm_saves_only_tensors_needed_for_backward(monkeypatch):
     """``_GroupedMMFunction`` skips saving ``mat_a`` when weights are frozen and skips ``mat_b`` when input is."""
-    from halo.kernels import grouped_mm as gmm_mod
-
     saved_records: list[tuple] = []
 
     class _FakeCtx:

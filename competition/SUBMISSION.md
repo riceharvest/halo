@@ -15,10 +15,10 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Four optimisations for `google/gemma-4-26B-A4B-it`, measured against `3a2f14ed` on the reference row
-`gemma4-26b-a4b-sft-ep2`: 2x B300, one node, EP2, ultrachat, gradient checkpointing off in the row's
-config. The first, second and fourth are on by default, so the row shows them; the third is opt-in and
-needs a measurement of its own.
+Five optimisations for `google/gemma-4-26B-A4B-it`, to be measured against `3a2f14ed` on the reference
+row `gemma4-26b-a4b-sft-ep2`: 2x B300, one node, EP2, ultrachat, gradient checkpointing off in the row's
+config. The first, second, fourth and fifth are on by default, so the row shows them; the third is opt-in
+and needs a measurement of its own.
 
 1. Fused softcap cross-entropy for the multimodal wrapper. `halo/model_loading/liger/family_specs.py`
    gives `gemma4_text` `causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")`,
@@ -41,10 +41,11 @@ needs a measurement of its own.
    predicted head and backward peaks stay inside the budget;
    `halo/callbacks/gradient_checkpointing_plan.py` tags each layer's recompute during the probe step.
    `gradient_checkpointing_plan: adaptive` turns it on for a config.
-4. Smaller MoE work. `halo/kernels/moe_route_sort.py` sorts 256 slots per block instead of 1024, which
-   fills all 148 SMs of an SM100 part and cuts the register pressure of the per-block bitonic sort by
-   four, and `halo/kernels/grouped_mm.py` saves an operand only when the other one needs a gradient, so a
-   frozen side retains nothing.
+4. Smaller MoE route sort. `halo/kernels/moe_route_sort.py` sorts 256 slots per block instead of 1024,
+   which fills every SM of an SM100 part and cuts the register pressure of the per-block bitonic sort
+   by four.
+5. A `grouped_mm` saved-tensor guard. `halo/kernels/grouped_mm.py` saves an operand only when the other
+   one needs a gradient, so a frozen side retains nothing.
 
 ## Result
 
@@ -52,9 +53,9 @@ No measurement is recorded yet. `result.baseline`, `result.value`, `result.repea
 `null` in `submission.yaml`, and `result.points` is empty, so this section holds no number until the row
 below runs and its `result:` block lands in the manifest unchanged.
 
-The points to fill are every point of the row. Sequence lengths 1024, 2048, 4096, 8192, 16384 and 32768
-tokens each run at batch 1 and at the largest batch that fits, with the base commit and this branch in the
-same job, 25 steps each, seed 42.
+The points to fill are every point of the row: each of its sequence lengths at batch 1 and at the largest
+batch that fits, with the base commit and this branch in the same job, on the row's own step count and
+seed.
 
 ## How to reproduce
 
@@ -66,10 +67,10 @@ python scripts/benchmarks/reference/compare.py report <root>/results/gemma4-26b-
 Run both inside the Halo image from the root of a clean checkout, with a scratch directory on a large
 disk (`whitehalo shell --scratch <directory> -- <command>`), on one node with 2 B300 GPUs. `report`
 prints the `result:` block for section 3 of the manifest, and the `result.json` it reads goes in section
-7's `artifacts`. `run.command` takes the row's single-point `measure` line once a point
-is chosen, and `run.config` the row's config
-`scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml`; both are still empty, as are
-`run.hardware` and `run.minutes`.
+7's `artifacts`. `run.config` names the row's own config,
+`scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml`, and `run.gpus` is 2, the row's
+`nproc`. `run.command`, `run.hardware` and `run.minutes` are still empty: they take the row's single-point
+`measure` line once a point is chosen and run, and no launch of this branch has run yet.
 
 ## What it builds on
 
@@ -88,7 +89,7 @@ are also Halo's own code at `base_commit`, reused as they are.
   is the fallback that keeps FSDP2, PEFT and DTensor paths correct but gains nothing there.
 - The fused softcap loss needs `use_liger_kernel: true`; with Liger off the logit plane materialises as
   before.
-- The 256-slot tile is sized for a 148-SM SM100 part and was not measured on H100, H200 or B200. The
+- The 256-slot tile is sized for an SM100 part and was not measured on H100, H200 or B200. The
   `grouped_mm` guard changes nothing when both operands are trainable.
 - What is checked here is the CPU suite:
   `tests/cpu/parallelism/test_fused_glu_activation_gates.py`,

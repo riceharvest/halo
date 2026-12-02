@@ -31,7 +31,7 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Packed dense GEGLU + Gemma4ForConditionalGeneration fused softcap CE + SM100 256-slot sort + adaptive GC"
+title: "Packed dense GEGLU + Gemma4ForConditionalGeneration fused softcap CE + SM100 256-slot sort + grouped_mm guard + adaptive GC"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Five optimisations for Gemma 4 26B A4B: (1) forward-only packed gate|up linear GEMM + in-place Triton _FusedPackedGLU (tanh-GEGLU) for Gemma4TextMLP without retaining a concatenated weight copy; (2) toolkit-side fused Liger cross-entropy with final_logit_softcapping wired onto both Gemma4ForCausalLM and Gemma4ForConditionalGeneration so the 262k logit plane never materialises; (3) SM100 256-slot MoE route-sort tiles; (4) grouped_mm saved-tensor guard avoiding unnecessary activation retention when weights are frozen; (5) per-layer greedy adaptive gradient checkpointing."
@@ -55,8 +55,8 @@ base_commit: "3a2f14edf675a35eb8330a781918df6909521524"
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
   command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
+  config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml"  # the row's config
+  gpus: 2           # the row's nproc: EP2 over 2 GPUs, one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
@@ -86,9 +86,9 @@ result:
 # ------------------------------------------------------------------------------------------------------------
 optimization:
   category: "sft-step-time"
-  dataset: "HuggingFaceFW/fineweb"
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The row gemma4-26b-a4b-sft-ep2 loads UltraChat at revision 8049631c405ae6576f93f445c6b8166f76f5505a, and the kit refuses data that differs from its own record, so the rerun has to train these rows. FineWeb is a pretraining corpus with no assistant turns; this config times an SFT step on chat rows (train_on_completions_only, assistant template <|turn>model), which a FineWeb sample would not measure."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -152,7 +152,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "The per-layer adaptive checkpointing policy is opt-in and the row's config asks for no gradient checkpointing, so the row cannot show it. The packed GEMM covers the dense Gemma4TextMLP only and declines on biased or hooked projections, non-tensor weights and mismatched shapes; the MoE experts keep their grouped GEMM path. The fused softcap loss needs use_liger_kernel: true. The 256-slot tile is sized for SM100 and was not measured on H100, H200 or B200, and the grouped_mm guard changes nothing when both operands are trainable. No GPU job was run, so result is empty."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
