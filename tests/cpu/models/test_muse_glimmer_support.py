@@ -156,11 +156,12 @@ def test_the_head_transform_is_the_multiplier_then_the_cap():
 
 def test_liger_keeps_the_forward_eager_and_fuses_the_loss_alone():
     """Upstream's applier would swap the centered norms, the rotary, the SwiGLU and the tower's LayerNorm, which no GPU
-    row has compared with the eager forward: the family's own spec claims both spellings and declares none of them."""
+    row has compared with the eager forward: the family's own spec claims both spellings and declares none of them. The
+    fused cross-entropy loss folds the logit scale and passes `final_logit_softcapping` into Liger's kernel."""
     applier = liger_applier("muse_glimmer")
     assert isinstance(applier, LigerApplier) and applier.upstream is None
     assert liger_applier("muse_glimmer_text") is applier
-    assert applier.defaults == {"rope": False, "cross_entropy": True, "model": None}
+    assert applier.defaults == {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "model": None}
 
 
 # --- Context parallelism ---------------------------------------------------------------------------------------------
