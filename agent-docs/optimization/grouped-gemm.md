@@ -102,7 +102,7 @@ The grouped GEMM is one part of an EP step, beside the all-to-all dispatch and c
 4. **Atomic-free expert permute.** It is always on in the grouped path: +18% (4k rows) to +65% (16k rows) on Qwen3.6 `ep8`, +24% on gpt-oss-20b `ep8`.
 5. **Leave `lowp_precision` off for throughput**; Halo's fp8/fp4 paths are for QAT. See [Low-Precision Kernels](low-precision-moe-kernels.md).
 
-Overlapping compute with communication has little left to hide, since dispatch is 9–13% of the EP phases. `HALO_EP_SHARED_OVERLAP=1` opts in to one narrow form: it runs the shared-expert FFN on a side stream during the dispatch all-to-all, on the families that have a shared expert ([DeepEP](../infrastructure/deepep.md)). The larger term at `ep8` is the wait for the busiest rank, which routing balance acts on and overlap does not.
+Overlapping compute with communication has little left to hide, since dispatch is 9–13% of the EP phases. `HALO_EP_SHARED_OVERLAP=1` opts in to one narrow form: it runs the shared-expert FFN on a side stream during the dispatch all-to-all, on the families that have a shared expert, and on Gemma 4 the dense `Gemma4TextMLP` leg that runs beside its routed experts ([DeepEP](../infrastructure/deepep.md)). The larger term at `ep8` is the wait for the busiest rank, which routing balance acts on and overlap does not.
 
 ## Low precision
 

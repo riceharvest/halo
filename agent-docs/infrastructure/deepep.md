@@ -253,6 +253,11 @@ the busiest rank ([measured split](../optimization/throughput-benchmarks.md#wher
 Qwen3.5-35B-A3B and Qwen3.6-35B-A3B `ep8` at 16k, with a small reduction-order shift in the gradients, and cost 4.6% on
 Qwen3.5-122B-A10B `ep8` with activation offload at 64k. `HALO_DEEPEP_NUM_SMS` tunes the split.
 
+Gemma 4 has no shared expert, and its dense `Gemma4TextMLP` is a sibling of the routed experts that reads only the
+layer's residual, so the flag runs its `pre_feedforward_layernorm` → MLP → `post_feedforward_layernorm_1` chain on the
+side stream too. `EPGemma4MoELayer` replaces `Gemma4TextDecoderLayer.forward` to start the routed leg first and add the
+two legs in upstream's order and dtype, so the flag changes no result. No Gemma 4 throughput measurement is published.
+
 ## Dispatch token ceiling
 
 A dispatch within one NVLink domain has no token ceiling: `ElasticBuffer` addresses its wire buffer with 64-bit
