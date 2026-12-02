@@ -170,6 +170,11 @@ The shared expert is Halo's, and the routed experts never run Liger's fused MoE 
 both MoE specs withhold it. The flag fuses the dense and shared-expert MLPs they name in `glu_mlp`, which every
 EP layer adopts unchanged, so `swiglu` is not forced off under EP for them.
 
+Where such an MLP's `gate_proj` and `up_proj` are plain, bias-free, hook-free `nn.Linear` layers, the forward packs
+them into one `[gate | up]` GEMM. The combine reads that buffer in place, so neither side of the activation is
+copied, and checkpoint weight names, FSDP2, PEFT and DTensor are untouched. `HALO_PACKED_GLU_LINEAR=0` keeps the
+two GEMMs ([Configuration reference](../reference/configuration-reference.md)).
+
 Measured on a 4-layer Qwen3.5-MoE under the EP layer: loss 6.95971 unfused vs 6.95981 fused (1.4e-5
 relative), shared-expert gradients at cosine 0.99947 and norm ratio 1.0065
 (`tests/gpu/kernels/test_liger_family_kernels.py`).
