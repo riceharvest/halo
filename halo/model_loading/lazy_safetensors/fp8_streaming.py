@@ -1,25 +1,20 @@
-"""On-the-fly streaming FP8 -> BF16/FP32 dequantization for Halo's lazy safetensors loader.
+"""Streaming FP8 -> BF16/FP32 dequantization for the lazy safetensors loader: the scale layouts it accepts, the
+pinned-memory prefetch that overlaps CPU shard reads with H2D copies, and the knobs that gate both.
 
-Supports both:
-- Static per-tensor and per-expert FP8 (e.g. ``mistralai/Mistral-Small-4-119B-2603``: ``fp8-e4m3`` weights with
-  co-located ``<name>_scale_inv`` scalars or 1-D per-expert scales for 3-D fused expert banks), and
-- Block-scaled FP8 (2-D or 3-D weights with ``weight_block_size`` and per-block ``<name>_scale_inv`` grids).
-
-Eliminates the offline FP8 -> BF16 disk conversion (~19 min / ~450 GiB for Mistral Small 4 119B) and, on CUDA,
-overlaps CPU safetensors reads into pinned host memory with asynchronous H2D transfers and GPU-side dequantization.
+It replaces an offline FP8 -> BF16 conversion of the whole checkpoint on disk. ``dequantize_fp8_tensor`` states the
+bit-identity it guarantees and the layouts it refuses.
 """
 
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import torch
 
-from halo.env import env_flag, parse_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 
 FP8_SCALE_SUFFIX = SCALE_SUFFIX
@@ -39,7 +34,7 @@ def is_fp8_tensor(tensor: torch.Tensor) -> bool:
 
 def streaming_fp8_env_override() -> bool | None:
     """Explicit ``HALO_STREAMING_FP8_LOAD`` boolean override, or ``None`` when unset."""
-    raw = os.environ.get("HALO_STREAMING_FP8_LOAD")
+    raw = env_str("HALO_STREAMING_FP8_LOAD")
     if raw is None or not raw.strip():
         return None
     return parse_flag(raw)
@@ -83,12 +78,52 @@ def parse_fp8_block_size(quant_config: dict[str, Any] | None) -> tuple[int, int]
     return block_rows, block_cols
 
 
+def _scaled_fp32(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    view_shape: tuple[int, ...] | None = None,
+    *,
+    scratch: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``weight`` widened to fp32 and scaled by ``scale``, in place on the widened buffer.
+
+    The widening is this path's peak allocation, and the multiply reuses it: an in-place fp32 multiply is element-wise
+    identical to the out-of-place one, so the result stays bit-for-bit the same. ``view_shape`` is applied after the
+    widening, where the buffer is contiguous, so a weight a conversion op left with an offset stride still loads.
+
+    ``copy=True`` because ``.to`` returns ``self`` for a tensor that is already fp32, and scaling that in place would
+    write through the caller's tensor — a checkpoint read, or a test's fixture.
+
+    ``scratch`` is a caller-owned fp32 buffer of the weight's shape, which the loader reuses across the tensors of
+    one load: a fresh buffer the size of the weight comes back from the kernel's page faults every time, and above
+    glibc's mmap threshold that costs more than the multiply does. ``copy_`` is the same FP8 -> fp32 conversion
+    ``.to`` performs.
+    """
+    if scratch is None:
+        scaled = weight.to(torch.float32, copy=True)
+    else:
+        if tuple(scratch.shape) != tuple(weight.shape) or scratch.dtype != torch.float32:
+            raise ValueError(
+                f"Dequant scratch {tuple(scratch.shape)} of {scratch.dtype} does not fit a weight of "
+                f"{tuple(weight.shape)}; the caller sizes one scratch per weight shape."
+            )
+        scratch.copy_(weight)
+        scaled = scratch
+    if view_shape is None:
+        scaled.mul_(scale)
+    else:
+        scaled.view(view_shape).mul_(scale)
+    return scaled
+
+
 def _dequantize_block_2d(
     weight: torch.Tensor,
     scale_inv: torch.Tensor,
     block_shape: tuple[int, int],
     name: str,
     out_dtype: torch.dtype,
+    *,
+    scratch: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, cols = weight.shape
     block_rows, block_cols = block_shape
@@ -102,11 +137,16 @@ def _dequantize_block_2d(
     if rows % block_rows == 0 and cols % block_cols == 0:
         # Exact divisible fast path: broadcast without allocating an expanded [rows, cols] scale buffer.
         # IEEE-754 elementwise fp32 multiply + cast is bit-identical to repeat_interleave.
-        dequant = weight.float().view(grid_rows, block_rows, grid_cols, block_cols) * scale_inv.float()[:, None, :, None]
+        dequant = _scaled_fp32(
+            weight,
+            scale_inv.float()[:, None, :, None],
+            (grid_rows, block_rows, grid_cols, block_cols),
+            scratch=scratch,
+        )
         return dequant.reshape(rows, cols).to(out_dtype)
     scales = scale_inv.float().repeat_interleave(block_rows, dim=0)[:rows]
     scales = scales.repeat_interleave(block_cols, dim=1)[:, :cols]
-    return (weight.float() * scales).to(out_dtype)
+    return _scaled_fp32(weight, scales, scratch=scratch).to(out_dtype)
 
 
 def _dequantize_block_3d(
@@ -115,6 +155,8 @@ def _dequantize_block_3d(
     block_shape: tuple[int, int],
     name: str,
     out_dtype: torch.dtype,
+    *,
+    scratch: torch.Tensor | None = None,
 ) -> torch.Tensor:
     experts, rows, cols = weight.shape
     block_rows, block_cols = block_shape
@@ -126,14 +168,16 @@ def _dequantize_block_3d(
             f"({experts}, ceil({rows}/{block_rows}), ceil({cols}/{block_cols})) = {(experts, grid_rows, grid_cols)}"
         )
     if rows % block_rows == 0 and cols % block_cols == 0:
-        dequant = (
-            weight.float().view(experts, grid_rows, block_rows, grid_cols, block_cols)
-            * scale_inv.float()[:, :, None, :, None]
+        dequant = _scaled_fp32(
+            weight,
+            scale_inv.float()[:, :, None, :, None],
+            (experts, grid_rows, block_rows, grid_cols, block_cols),
+            scratch=scratch,
         )
         return dequant.reshape(experts, rows, cols).to(out_dtype)
     scales = scale_inv.float().repeat_interleave(block_rows, dim=1)[:, :rows, :]
     scales = scales.repeat_interleave(block_cols, dim=2)[:, :, :cols]
-    return (weight.float() * scales).to(out_dtype)
+    return _scaled_fp32(weight, scales, scratch=scratch).to(out_dtype)
 
 
 def _infer_block_size(rows: int, cols: int, grid_rows: int, grid_cols: int) -> tuple[int, int] | None:
@@ -152,6 +196,7 @@ def dequantize_fp8_tensor(
     block_size: tuple[int, int] | None = None,
     name: str = "",
     out_dtype: torch.dtype = torch.bfloat16,
+    scratch: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dequantize an FP8-E4M3 weight tensor with its ``_scale_inv`` tensor in fp32, rounding once to ``out_dtype``.
 
@@ -160,27 +205,30 @@ def dequantize_fp8_tensor(
     - per-expert 1-D scale on a 3-D fused expert bank ``[E, ...]``,
     - 2-D block-scaled weights ``[R, C]`` with ``[ceil(R/br), ceil(C/bc)]`` scales,
     - 3-D block-scaled expert banks ``[E, R, C]`` with ``[E, ceil(R/br), ceil(C/bc)]`` scales.
+
+    ``scratch`` is an fp32 buffer of ``weight``'s shape the caller may lend to avoid allocating one per weight; the
+    result never aliases it, so a loader may hand the same buffer to the next tensor.
     """
     if scale_inv.numel() == 1:
-        return (weight.float() * scale_inv.squeeze().float()).to(out_dtype)
+        return _scaled_fp32(weight, scale_inv.squeeze().float(), scratch=scratch).to(out_dtype)
 
     if weight.dim() == 3:
         squeezed = scale_inv.squeeze()
         if squeezed.dim() == 1 and squeezed.shape[0] == weight.shape[0]:
-            return (weight.float() * squeezed.float().view(-1, 1, 1)).to(out_dtype)
+            return _scaled_fp32(weight, squeezed.float().view(-1, 1, 1), scratch=scratch).to(out_dtype)
         if scale_inv.dim() == 3 and scale_inv.shape[0] == weight.shape[0]:
             resolved_block = block_size or _infer_block_size(
                 weight.shape[1], weight.shape[2], scale_inv.shape[1], scale_inv.shape[2]
             )
             if resolved_block is not None:
-                return _dequantize_block_3d(weight, scale_inv, resolved_block, name, out_dtype)
+                return _dequantize_block_3d(weight, scale_inv, resolved_block, name, out_dtype, scratch=scratch)
 
     if weight.dim() == 2 and scale_inv.dim() == 2:
         resolved_block = block_size or _infer_block_size(
             weight.shape[0], weight.shape[1], scale_inv.shape[0], scale_inv.shape[1]
         )
         if resolved_block is not None:
-            return _dequantize_block_2d(weight, scale_inv, resolved_block, name, out_dtype)
+            return _dequantize_block_2d(weight, scale_inv, resolved_block, name, out_dtype, scratch=scratch)
 
     raise ValueError(
         f"Unsupported FP8 scale layout for {name or '<tensor>'}: "

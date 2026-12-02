@@ -42,7 +42,9 @@ description: >-
   per-tensor and per-expert 3-D expert bank scales (EP-sharded on dim 0) as well as 2-D/3-D block-scaled FP8
   (weight_scale_inv with zero-copy broadcast fast path), overlaps CPU safetensors reads in pinned memory with
   non-blocking CUDA H2D transfers and GPU-side dequantization, and verifies exact SHA-256 bit-identity against
-  offline conversion. Also updates SM100 moe_route_sort tiles to _BLOCK_SLOTS=256 in halo/kernels/moe_route_sort.py.
+  offline conversion. The dequantization itself scales the fp32 widening in place and reuses one widening buffer sized to
+  the widest weight across a load, which removes a second buffer the size of every weight and the page faults a
+  fresh one costs; both are element-wise identical to the out-of-place product, so the bits do not move. Also updates SM100 moe_route_sort tiles to _BLOCK_SLOTS=256 in halo/kernels/moe_route_sort.py.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -62,7 +64,7 @@ base_commit: "3a2f14edf675a35eb8330a781918df6909521524"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode static --repeats 3"       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --json_out /tmp/opt_mistral_bench.json"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -82,7 +84,7 @@ result:
   value: 0.24       # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "CPU smoke measurement on synthetic Mistral-Small-4-shaped FP8 checkpoint (109M params, 0 GiB extra disk vs 208 MiB offline conversion, SHA-256 bit-identical on all 20 tensors); no GPU measurement yet"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "CPU smoke measurement on a synthetic Mistral-Small-4-shaped FP8 checkpoint (109M params, 0 GiB extra disk vs 208 MiB offline conversion, SHA-256 bit-identical on all 20 tensors); one command reports both points and prints the JSON its result block came from; no GPU measurement yet. These numbers were taken before the in-place and reused-buffer dequantization, which only raises the value side and leaves the baseline side untouched."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -166,9 +168,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Mistral Vibe", model: "deepseek-v4-1-flash-1017"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "The measured runs are a synthetic checkpoint, not the release, so they say nothing about how the real shards load from disk. No GPU was available to measure on: the pinned prefetch and the overlap on a copy stream are checked by reading the code only, and run.hardware is empty for that reason. run.command names a script this branch adds, so it cannot be replayed on base_commit; the script measures both sides in one process. The moe_route_sort tile change is untimed. An FP8 checkpoint whose scale layout matches neither a per-tensor scalar, a per-expert 1-D scale, a 2-D block grid nor a 3-D block grid is refused with an error."     # free form: where it does not help, what it costs, what you did not test
+limitations: "The measured runs are a synthetic checkpoint, not the release, so they say nothing about how the real shards load from disk. No GPU was available to measure on: the pinned prefetch and the overlap on a copy stream are checked by reading the code only, and run.hardware is empty for that reason. run.command names a script this branch adds, so it cannot be run on base_commit at all; the script measures both sides in one process, and its base side is the offline conversion and the BF16 load the base commit also has. The moe_route_sort tile change is untimed. An FP8 checkpoint whose scale layout matches neither a per-tensor scalar, a per-expert 1-D scale, a 2-D block grid nor a 3-D block grid is refused with an error."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

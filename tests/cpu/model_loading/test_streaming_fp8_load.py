@@ -167,6 +167,84 @@ def test_block_scaled_3d_expert_bank_matches_per_expert_2d_reference(rows, cols,
     assert _same_bits(got, ref_bank)
 
 
+def test_block_scaled_fp8_accepts_a_non_contiguous_weight_bit_for_bit():
+    """A conversion op can leave the weight transposed, and the scale grid rode along with it."""
+    torch.manual_seed(4)
+    block_size = (128, 128)
+
+    w, s = _quantize_block_fp8_2d(torch.randn(256, 512), block_size)
+    transposed, transposed_scale = w.t(), s.t()
+    assert not transposed.is_contiguous()
+    got = dequantize_fp8_tensor(transposed, transposed_scale, block_size=block_size, name="linear.weight")
+    ref = dequantize_block_fp8(transposed.contiguous(), transposed_scale, block_size, "linear.weight")
+    assert _same_bits(got, ref)
+
+    bank = torch.stack([w, w.flip(0)]).transpose(1, 2)
+    bank_scale = torch.stack([s, s.flip(0)]).transpose(1, 2)
+    assert not bank.is_contiguous()
+    got_bank = dequantize_fp8_tensor(bank, bank_scale, block_size=block_size, name="experts.gate_up_proj")
+    ref_bank = torch.stack(
+        [dequantize_block_fp8(bank[i].contiguous(), bank_scale[i], block_size, "expert") for i in range(bank.shape[0])]
+    )
+    assert _same_bits(got_bank, ref_bank)
+
+
+def test_dequantization_never_scales_the_checkpoint_tensor_in_place():
+    """The fp32 widening is a copy, and the scale is applied to that copy.
+
+    Scaling the source would write through the loader's read of the checkpoint: the tensor is a view into the
+    shard the next key is read from, so the weight a streaming load returns would be the one it started with,
+    multiplied twice.
+    """
+    torch.manual_seed(5)
+    block_size = (128, 128)
+    w, s = _quantize_block_fp8_2d(torch.randn(256, 256), block_size)
+    before = w.view(torch.uint8).clone()
+    got = dequantize_fp8_tensor(w, s, block_size=block_size, name="linear.weight")
+    assert got.data_ptr() != w.data_ptr()
+    assert torch.equal(w.view(torch.uint8), before), "the FP8 checkpoint tensor was modified in place"
+
+    static, static_scale = _quantize_static_fp8(torch.randn(8, 64, 32), per_expert=True)
+    static_before = static.view(torch.uint8).clone()
+    dequantize_fp8_tensor(static, static_scale, name="experts.gate_up_proj")
+    assert torch.equal(static.view(torch.uint8), static_before), "the per-expert FP8 bank was modified in place"
+
+    # An fp32 tensor is not this function's job, but ``float()`` would hand back the same object and the scale would
+    # then land in the caller's tensor instead of the result.
+    already_wide, wide_scale = torch.randn(16, 32), torch.tensor(0.5)
+    wide_before = already_wide.clone()
+    wide = dequantize_fp8_tensor(already_wide, wide_scale, name="linear.weight")
+    assert torch.equal(already_wide, wide_before), "an fp32 input tensor was modified in place"
+    assert wide.data_ptr() != already_wide.data_ptr()
+
+
+def test_dequant_scratch_is_reused_but_never_returned():
+    """The loader widens each weight into one fp32 buffer per shape, and the load keeps what the dequant returned.
+
+    ``copy_`` is the same FP8 -> fp32 conversion ``.to`` performs and the multiply is element-wise, so a reused buffer
+    changes no bit; the result is a fresh tensor of ``out_dtype``, so the next weight may overwrite the buffer.
+    """
+    torch.manual_seed(6)
+    w, s = _quantize_static_fp8(torch.randn(8, 64, 32), per_expert=True)
+    scratch = torch.empty(w.shape, dtype=torch.float32)
+    got = dequantize_fp8_tensor(w, s, name="experts.gate_up_proj", scratch=scratch)
+    assert _same_bits(got, _dequantize_static_fp8(w, s, "experts.gate_up_proj"))
+    assert got.data_ptr() != scratch.data_ptr()
+
+    w2, s2 = _quantize_static_fp8(torch.randn(8, 64, 32), per_expert=True)
+    got2 = dequantize_fp8_tensor(w2, s2, name="experts.gate_up_proj", scratch=scratch)
+    assert _same_bits(got2, _dequantize_static_fp8(w2, s2, "experts.gate_up_proj"))
+    assert _same_bits(got, _dequantize_static_fp8(w, s, "experts.gate_up_proj")), "reusing the buffer rewrote a load"
+
+    bw, bs = _quantize_block_fp8_2d(torch.randn(64, 64), (32, 32))
+    block_scratch = torch.empty(bw.shape, dtype=torch.float32)
+    got_block = dequantize_fp8_tensor(bw, bs, block_size=(32, 32), name="linear.weight", scratch=block_scratch)
+    assert _same_bits(got_block, dequantize_block_fp8(bw, bs, (32, 32), "linear.weight"))
+
+    with pytest.raises(ValueError, match="scratch"):
+        dequantize_fp8_tensor(w, s, name="experts.gate_up_proj", scratch=torch.empty(3, 3, dtype=torch.float32))
+
+
 def test_mismatched_scale_layout_raises():
     w = torch.zeros(64, 64, dtype=torch.float8_e4m3fn)
     bad_scale = torch.ones(3, 3, dtype=torch.float32)

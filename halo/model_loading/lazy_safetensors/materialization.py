@@ -159,6 +159,7 @@ class SafetensorsWeightLoader:
         self._fp8_block_size = fp8_block_size
         self._streaming_fp8 = streaming_fp8_enabled(default=True) if streaming_fp8 is None else streaming_fp8
         self._handles: dict = {}
+        self._dequant_scratch: torch.Tensor | None = None
 
     def load_into_model(
         self,
@@ -202,6 +203,7 @@ class SafetensorsWeightLoader:
             )
         finally:
             self._handles.clear()
+            self._dequant_scratch = None
 
     def _load_into_model_async_cuda(
         self,
@@ -261,6 +263,7 @@ class SafetensorsWeightLoader:
             )
         finally:
             cpu_handles.clear()
+            self._dequant_scratch = None
 
     def _finalize_and_assign(
         self,
@@ -291,7 +294,12 @@ class SafetensorsWeightLoader:
             else:
                 out_dtype = dtype or torch.bfloat16
             tensor = dequantize_fp8_tensor(
-                tensor, scale, block_size=self._fp8_block_size, name=plan.model_key, out_dtype=out_dtype
+                tensor,
+                scale,
+                block_size=self._fp8_block_size,
+                name=plan.model_key,
+                out_dtype=out_dtype,
+                scratch=self._dequant_scratch_for(tensor, out_dtype),
             )
             dequantized = True
         elif tensor.is_floating_point() and is_param:
@@ -325,6 +333,23 @@ class SafetensorsWeightLoader:
             shard_total=plan.shard_total,
         )
 
+    def _dequant_scratch_for(self, tensor: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor | None:
+        """The fp32 staging buffer to widen ``tensor`` into, reused across the tensors of one load, or ``None``.
+
+        A fresh buffer the size of a weight sits above glibc's mmap threshold, so its pages come back from the kernel
+        on every tensor and cost more than the dequant multiply does. One buffer that grows to the largest weight
+        turns that into a plain write without raising the peak: the widest tensor still sizes it, exactly as the
+        transient allocation it replaces did, and every narrower one is a prefix of it. A CUDA tensor gets ``None``
+        because the caching allocator already reuses the block, and so does an fp32 result, where the widening would
+        be handed back as the loaded tensor and overwritten by the next key.
+        """
+        if tensor.device.type != "cpu" or out_dtype == torch.float32:
+            return None
+        needed = tensor.numel()
+        if self._dequant_scratch is None or self._dequant_scratch.numel() < needed:
+            self._dequant_scratch = torch.empty(needed, dtype=torch.float32)
+        return self._dequant_scratch[:needed].view(tensor.shape)
+
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
         if handle is None:
@@ -333,9 +358,7 @@ class SafetensorsWeightLoader:
             )
         return handle
 
-    def _read_with_handle(
-        self, disk_key: str, plan: WeightPlan, handle_fn: Callable[[str], object]
-    ) -> torch.Tensor:
+    def _read_with_handle(self, disk_key: str, plan: WeightPlan, handle_fn: Callable[[str], object]) -> torch.Tensor:
         """``disk_key`` read the way ``plan`` reads its own key: whole, or this rank's expert slice."""
         shard_file = self._weight_map.get(disk_key)
         if shard_file is None:

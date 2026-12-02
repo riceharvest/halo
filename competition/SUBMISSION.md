@@ -28,6 +28,11 @@ owns. `MISTRAL4.lazy_decodes_fp8` in `halo/models/moe/family_specs.py` enables t
 weight it produces is bit-identical to the offline conversion, so a run trains the same rows with the same
 token IDs as the base commit.
 
+The dequantization multiplies the fp32 widening in place instead of allocating a second buffer the size of
+every weight, and the loader keeps one widening buffer, sized to the widest weight of the load, and reuses it
+for every tensor: a fresh buffer that size sits above glibc's mmap threshold, so its pages come back from the
+kernel on every weight. Both are element-wise identical to the out-of-place product, so the rounding does not move.
+
 The same branch lowers `_BLOCK_SLOTS` in `halo/kernels/moe_route_sort.py` from 1024 to 256, so a tile covers 256
 slots and stays warp-aligned. Nothing here times that change.
 
@@ -43,17 +48,25 @@ shards.
 
 On both, SHA-256 of all 20 parameters matches between the two sides on every repeat.
 
+These numbers predate the in-place and reused-buffer dequantization described above, which only raises the
+changed side and leaves the base side untouched; they were not measured again because the host they came from
+was shared with other work at the time. Every field is therefore a floor on the changed side, never a ceiling.
+
 There is no GPU number yet, and `run.hardware` in the manifest is empty for that reason.
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode static --repeats 3
+python scripts/benchmarks/opt_mistral_weight_load_bench.py --mode both --repeats 3 --json_out /tmp/opt_mistral_bench.json
 ```
 
-Run `--mode block` for the second point. The command downloads nothing, needs no dataset, prints the digests
-it compared and removes its temporary checkpoint. On the host measured here it finished in seconds. On a GPU
-host it takes the same arguments through the pinned asynchronous path, so its numbers differ from these.
+One command reports both points: it prints JSON whose `baseline`, `value`, `points`, `repeats`, `seed` and
+`conditions` are the fields of section 3 of the manifest, and whose `diagnostics` hold the per-mode timings and
+the digest it compared. The command downloads nothing, needs no dataset, writes only its JSON outside the
+repository tree and removes its temporary checkpoint. On the host measured here it finished in a few seconds.
+On a GPU host it also times the pinned prefetcher against the same load with the prefetch off, and reports
+that as `diagnostics.<mode>.prefetch`; without a CUDA device it says why it skipped and still reports both
+points.
 
 ## What it builds on
 
@@ -66,8 +79,9 @@ Nothing. The FP8 scale layouts follow Mistral's released checkpoint and the conv
   load from a disk.
 - The host that measured these has no GPU. `AsyncPinnedPrefetcher`, the pinned host staging and the overlap on a
   copy stream are exercised only by reading the code, since no run on this host reached them.
-- `run.command` names a script this branch adds, so it does not exist on the base commit and its base side
-  cannot be replayed there. The script measures both sides itself in one process.
+- `run.command` names a script this branch adds, so it does not exist on the base commit and it cannot be run
+  there at all. The script measures both sides itself in one process: its base side is the offline conversion
+  and the BF16 load, which the base commit also has, and it refuses to report unless the digests match.
 - The route-sort tile change is untimed.
 - The path handles FP8-E4M3 weights that carry `<name>_scale_inv`: a per-tensor scalar, a per-expert 1-D scale on
   a 3-D expert bank, or a 2-D and 3-D block grid. An FP8 checkpoint that matches none of those is refused with
