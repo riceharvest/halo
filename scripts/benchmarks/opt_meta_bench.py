@@ -189,7 +189,7 @@ def main():
     # Verify fused vs unfused parity at seq=1024.
     if fused:
         print("# Verifying fused vs unfused parity at seq=1024...")
-        generator = torch.Generator().manual_seed(9999)
+        generator = torch.Generator(device="cuda").manual_seed(9999)
         input_ids = torch.randint(0, TEXT_CONFIG["vocab_size"], (1, 1024), generator=generator, device="cuda")
         labels = input_ids.clone()
         model_unfused = build_model(False)
