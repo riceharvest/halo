@@ -238,17 +238,19 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if args.gradient_checkpointing_plan == "auto":
-        callbacks.append(
-            build_gradient_checkpointing_plan_callback(
-                training_config,
-                model,
-                context.parallelism_config,
-                context.trainer_cls,
-                packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
-            )
+    if args.gradient_checkpointing_plan in ("auto", "adaptive"):
+        plan_kwargs: dict[str, object] = {"packed_rows": packed_rows, "multimodal_rows": multimodal_rows}
+        if args.gradient_checkpointing_plan == "adaptive":
+            plan_kwargs["adaptive"] = True
+        plan_callback = build_gradient_checkpointing_plan_callback(
+            training_config,
+            model,
+            context.parallelism_config,
+            context.trainer_cls,
+            **plan_kwargs,
         )
+        if plan_callback is not None:
+            callbacks.append(plan_callback)
     return callbacks
 
 

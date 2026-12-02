@@ -82,26 +82,38 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
 
     hidden_states = hidden_states.float()
     pad_size = (chunk_size - length % chunk_size) % chunk_size
-    residual = D[..., None] * nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size)
+    residual = D[..., None] * hidden_states
 
     x, A, B, C = (
         nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
         for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
     )
     chunks = x.shape[1]
-    A = A.permute(0, 3, 1, 2)
+    # Keep head/group axes before chunk-position so every contraction runs as a direct batched GEMM
+    # without einsum's internal transposes or materializing G.repeat_interleave across heads_per_group.
+    A = A.transpose(2, 3)
     A_cumsum = torch.cumsum(A, dim=-1)
+    x_bchlp = x.transpose(2, 3)
+    B_g = B.transpose(2, 3)
+    C_g = C.transpose(2, 3)
 
     L = torch.exp(nemotron_modeling.segment_sum(A))
-    G = torch.einsum("bclgn,bcsgn->bclsg", C, B)
-    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
+    G = torch.matmul(C_g, B_g.transpose(-1, -2))
+    M = (G.unsqueeze(3) * L.view(batch, chunks, groups, heads_per_group, chunk_size, chunk_size)).view(
+        batch, chunks, heads, chunk_size, chunk_size
+    )
     del G, L
-    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
+    y_diag = torch.matmul(M, x_bchlp)
     del M
 
-    decay = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
-    x_decay = (x * decay).reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
-    states = torch.einsum("bclgn,bclgqp->bcgqpn", B, x_decay).reshape(batch, chunks, heads, head_dim, state_size)
+    decay = torch.exp(A_cumsum[..., -1:] - A_cumsum).unsqueeze(-1)
+    x_decay = (
+        (x_bchlp * decay)
+        .view(batch, chunks, groups, heads_per_group, chunk_size, head_dim)
+        .transpose(-1, -2)
+        .reshape(batch, chunks, groups, heads_per_group * head_dim, chunk_size)
+    )
+    states = torch.matmul(x_decay, B_g).view(batch, chunks, heads, head_dim, state_size)
     del x_decay
 
     previous = (
@@ -109,19 +121,27 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
         if initial_states is None
         else initial_states[:, None].to(dtype=states.dtype, device=states.device)
     )
-    decay_chunk = nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
-    joined = torch.cat([previous, states], dim=1)
-    new_states = torch.einsum("bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), joined)
-    states, final_state = new_states[:, :-1], new_states[:, -1]
+    decay_chunk = torch.exp(nemotron_modeling.segment_sum(F.pad(A_cumsum[..., -1].transpose(1, 2), (1, 0))))
+    joined = (
+        torch.cat([previous, states], dim=1)
+        .transpose(1, 2)
+        .reshape(batch, heads, chunks + 1, head_dim * state_size)
+    )
+    new_states = torch.matmul(decay_chunk, joined).view(batch, heads, chunks + 1, head_dim, state_size)
+    states, final_state = new_states[:, :, :-1].transpose(1, 2), new_states[:, :, -1]
 
-    grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
+    grouped_states = states.reshape(batch, chunks, groups, heads_per_group * head_dim, state_size)
     y_off = (
-        torch.einsum("bclgn,bcgqpn->bclgqp", C, grouped_states).reshape(batch, chunks, chunk_size, heads, head_dim)
-        * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
+        torch.matmul(grouped_states, C_g.transpose(-1, -2))
+        .view(batch, chunks, heads, head_dim, chunk_size)
+        .transpose(-1, -2)
+        * torch.exp(A_cumsum).unsqueeze(-1)
     )
 
-    output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
-    return (output[:, :length] if pad_size > 0 else output), final_state
+    output = (y_diag + y_off).transpose(2, 3).reshape(batch, -1, heads, head_dim)
+    if pad_size > 0:
+        output = output[:, :length]
+    return output + residual, final_state
 
 
 def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:

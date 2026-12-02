@@ -12,7 +12,8 @@ from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
-_BLOCK_SLOTS = 1024
+# 256 slots fills all 148 SMs on Blackwell (B200/B300) and cuts per-block bitonic sort register pressure by 4x.
+_BLOCK_SLOTS = 256
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048

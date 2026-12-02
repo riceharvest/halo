@@ -207,3 +207,48 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
     for index, layer in enumerate(layers):
         layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
     return sum(layer.gradient_checkpointing for layer in layers)
+
+
+def resolve_adaptive_unchecked_layers(
+    step: StepMemory,
+    layer_recompute_totals: tuple[int, ...],
+    budget_bytes: int,
+) -> tuple[tuple[int, ...], int]:
+    """Per-layer optimal greedy un-checkpointing: given each layer's measured recompute bytes, un-checkpoint the
+    cheapest layers first while staying strictly within ``budget_bytes``. Particularly effective on hybrid
+    Mamba/Attention/MoE architectures like Nemotron-H where layer activation sizes vary widely by block kind."""
+    num_layers = len(layer_recompute_totals)
+    candidates: list[tuple[int, int]] = []
+    for index, total_bytes in enumerate(layer_recompute_totals):
+        if total_bytes <= 0:
+            continue
+        net_cost = max(total_bytes - step.layer_input_bytes, step.layer_input_bytes)
+        candidates.append((net_cost, index))
+    candidates.sort()
+
+    unchecked: list[int] = []
+    extra = 0
+    for net_cost, index in candidates:
+        all_unchecked = len(unchecked) + 1 == num_layers
+        head_phase = step.head_phase_peak + extra + net_cost
+        backward = step.backward_peak + extra + net_cost - (step.layer_recompute_bytes if all_unchecked else 0)
+        predicted = max(head_phase, backward, step.peak)
+        if predicted <= budget_bytes:
+            unchecked.append(index)
+            extra += net_cost
+    all_unchecked = len(unchecked) == num_layers and num_layers > 0
+    final_head = step.head_phase_peak + extra
+    final_backward = step.backward_peak + extra - (step.layer_recompute_bytes if all_unchecked else 0)
+    return tuple(sorted(unchecked)), max(final_head, final_backward, step.peak)
+
+
+def apply_checkpointing_mask(model: torch.nn.Module, unchecked_layers: set[int]) -> int:
+    """Turn off gradient checkpointing on ``unchecked_layers`` (positional indices in :func:`plan_layers`)."""
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    for index, layer in enumerate(layers):
+        layer.gradient_checkpointing = index not in unchecked_layers
+    return sum(layer.gradient_checkpointing for layer in layers)
