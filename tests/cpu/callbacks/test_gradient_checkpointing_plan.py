@@ -44,15 +44,20 @@ from halo.models.gradient_checkpointing_plan import (
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
+    apply_checkpointing_mask,
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
+    checkpointed_pass_count,
+    passes_vector,
     plan_budget_bytes,
     plan_layers,
+    plan_passes,
     predict_peak,
     recompute_floor_index,
     refusal_reasons,
     reject_unplannable_run,
+    resolve_adaptive_unchecked_layers,
     resolve_policy,
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
@@ -371,6 +376,77 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
 
 
+def test_a_looped_layer_prices_every_pass_it_makes_and_not_a_single_layer():
+    """Inkling-2-Mini runs layers 6-17 three times: the layer count prices 4 activation sets where the forward makes
+    8, so a policy that ignored the passes would under-read the peak by half."""
+    stride = (1, 3, 3, 1)
+    assert passes_vector(4, stride) == stride
+    assert passes_vector(4) == (1, 1, 1, 1)
+    # transformers flips a layer's flag, so a looped layer's passes are all in or all out.
+    assert checkpointed_pass_count(stride, CHECKPOINTING_OFF) == 0
+    assert checkpointed_pass_count(stride, 2) == stride[0] + stride[2] == 4
+    assert checkpointed_pass_count((1, 1, 1, 1), 2) == 2
+    # One layer call's activations, over 8 calls rather than 4: 40 bytes of extra activations become 80.
+    assert predict_peak(_memory(), 4, CHECKPOINTING_OFF, stride) == 170
+    assert predict_peak(_memory(), 4, CHECKPOINTING_OFF) == 130
+    # Every step still checkpoints more calls than the last, or the restart floor would not tighten.
+    assert candidate_policies(4, stride) == [CHECKPOINTING_OFF, 4, 3, 2, 1]
+    counts = [checkpointed_pass_count(stride, k) for k in candidate_policies(4, stride)]
+    assert counts == sorted(counts)
+    with pytest.raises(ValueError, match="prices 3 layer passes for a decoder of 4"):
+        passes_vector(4, (1, 1, 1))
+
+
+def test_the_plan_reads_each_layer_s_passes_from_the_config():
+    assert plan_passes(_tiny("dense")) == (1,) * LAYERS
+    looped = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    passes = plan_passes(looped)
+    assert len(passes) == len(plan_layers(looped)) and max(passes) > 1
+    assert passes == passes_vector(len(passes), passes)
+    # A looped layout goes into the fingerprint, so a record measured on the unlooped shape never floors it.
+    fingerprint = build_plan_fingerprint(
+        SFTConfig(output_dir="/tmp/x", use_cpu=True, max_length=SEQ),
+        looped,
+        ParallelismConfig(),
+        num_layers=len(passes),
+        total_device_bytes=2**34,
+    )
+    assert fingerprint["layer_passes"] == list(passes)
+    assert "layer_passes" not in build_plan_fingerprint(
+        SFTConfig(output_dir="/tmp/x", use_cpu=True, max_length=SEQ),
+        _tiny("dense"),
+        ParallelismConfig(),
+        num_layers=LAYERS,
+        total_device_bytes=2**34,
+    )
+
+
+def test_adaptive_unchecking_takes_the_cheapest_bytes_per_pass_first_and_stays_inside_the_budget():
+    """Per-layer greedy: 10, 20 and 30 net bytes with one pass each, so the cheapest goes first and the next is only
+    taken when the peak it makes still fits."""
+    step = _memory()
+    totals = (31, 11, 21)  # net of their input bytes: 30, 10, 20
+    assert resolve_adaptive_unchecked_layers(step, totals, 10**9) == ((0, 1, 2), 150)
+    assert resolve_adaptive_unchecked_layers(step, totals, 111) == ((1,), 110)
+    assert resolve_adaptive_unchecked_layers(step, totals, 130) == ((1, 2), 130)
+    # A layer that measured nothing is not a candidate, and one whose total is inside its own input bytes is priced at
+    # its input bytes rather than as free.
+    assert resolve_adaptive_unchecked_layers(step, (0, 11, 0), 10**9)[0] == (1,)
+    assert resolve_adaptive_unchecked_layers(step, (1, 1), 10**9)[1] > 0
+    # The predicted peak never falls below the fully checkpointed reading it starts from.
+    assert all(resolve_adaptive_unchecked_layers(step, totals, budget)[1] >= step.peak for budget in (10**9, 111))
+
+
+def test_the_mask_unchecks_exactly_the_layers_the_greedy_choice_names():
+    model = _tiny("dense")
+    model.gradient_checkpointing_enable()
+    assert apply_checkpointing_mask(model, {1, 3}) == LAYERS - 2
+    assert [layer.gradient_checkpointing for layer in plan_layers(model)] == [
+        index not in (1, 3) for index in range(LAYERS)
+    ]
+    assert apply_checkpointing_mask(model, set()) == LAYERS
+
+
 _CLEAN = PlanContext(
     num_layers=LAYERS,
     gradient_checkpointing=True,
@@ -383,7 +459,6 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
-    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -401,7 +476,6 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
-        {"looped_layers": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -678,11 +752,12 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
+    assert refusal_reasons(looped) == [] and looped.looped_layers
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -850,6 +925,35 @@ def test_the_builder_needs_a_gpu(tmp_path):
         )
 
 
+def test_the_adaptive_builder_skips_what_auto_refuses_and_plans_unpacked_rows_of_a_known_length(tmp_path):
+    """``adaptive`` is the default plan, so a run it cannot price keeps full checkpointing silently instead of failing
+    the launch; unpacked rows are priceable when ``max_length`` pins the step's token count."""
+    config = SFTConfig(output_dir=str(tmp_path), bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ)
+    model = _enabled("dense")
+    build = functools.partial(
+        build_gradient_checkpointing_plan_callback, config, model, ParallelismConfig(), _PlainTrainer
+    )
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=2**34)),
+        mock.patch.object(plan_callback, "detect_gpu_model", return_value="B300"),
+    ):
+        assert build(packed_rows=True, multimodal_rows=False).adaptive is False
+        # auto refuses unpacked rows: the measured step need not be the largest.
+        with pytest.raises(ValueError, match="does not pack"):
+            build(packed_rows=False, multimodal_rows=False)
+        # adaptive prices them, because on_step_end checks measured_seq_len against max_length before relaxing.
+        unpacked = build(packed_rows=False, multimodal_rows=False, adaptive=True)
+        assert unpacked is not None and unpacked.adaptive and unpacked.context.packed_rows is False
+        # A reason that still holds is skipped quietly, and the coarse ladder still applies.
+        assert build(packed_rows=True, multimodal_rows=True, adaptive=True) is None
+    with mock.patch.object(torch.cuda, "is_available", return_value=False):
+        assert build(packed_rows=True, multimodal_rows=False, adaptive=True) is None
+        with pytest.raises(ValueError, match="GPU"):
+            build(packed_rows=True, multimodal_rows=False)
+
+
 def test_the_script_hands_the_plan_the_rows_its_caller_names():
     context = ScriptContext(
         parallelism_config=ParallelismConfig(),
@@ -867,13 +971,16 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "adaptive": False}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "adaptive": False}
+        args.gradient_checkpointing_plan = "adaptive"
+        configure_balancing_and_build_callbacks(args, "config", "model", context, packed_rows=True)
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": False, "adaptive": True}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
-        assert build.call_count == 2
+        assert build.call_count == 3
 
 
 class _Stop(Exception):

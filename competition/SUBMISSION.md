@@ -5,38 +5,76 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-meta
+- Model: meta-models/Muse-Glimmer-30B
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): none. The kit at `base_commit` has no row for a Meta model, so this is a
+  benchmark of our own, `scripts/benchmarks/opt_meta_bench.py`, as sections 2 and 3 of the manifest describe.
+- Best-use tracks: none
+- Team lead: @riceharvest
+- Branch of the public fork that holds the final code: opt-meta
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Muse Glimmer (30B, 202k vocabulary) and Muse Spark both apply `final_logit_softcapping=20.0` before the loss.
+Halo's fused linear cross-entropy already carries that softcap inside Liger's kernel, but the fused-loss forward
+refused every softcapped model, so each Muse SFT step materialized the whole `[B*S, vocab]` logits plane. The
+refusal is gone, the fused loss passes the softcap through to the kernel and slices the head weight for
+vocabulary cuts, and both Muse family specs default to the fused path. Two smaller changes ride along: the
+`moe_route_sort` block tile drops from 1024 to 256 slots, which fills all 148 SMs on Blackwell and cuts the
+per-block bitonic sort's register pressure by 4x, and Halo's per-layer greedy adaptive gradient-checkpointing
+plan is now wired to the trainer's `gradient_checkpointing_plan`, so a step that fits its memory budget leaves
+its cheapest layers un-checkpointed instead of recomputing every one.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Peak allocated GPU memory of one SFT step, on one B200, on a scaled Muse Glimmer in the release layout
+(16 text layers, hidden 4096, 202k vocabulary, `final_logit_softcapping=20.0`), batch 1, bf16, SDPA, full
+gradient checkpointing on both arms, mean of 5 timed steps after 3 warm-up steps, data seed 1234, model seed 42.
+The baseline is the materialized logits plane, which is all `base_commit` can do for a softcapped model; the
+value is the fused kernel. The loss does not move: the worst delta between the two arms over the measured points
+is 1.53e-05, Liger recomputing the same logits in chunks.
+
+| sequence length | baseline | with the change | cut |
+|---|---|---|---|
+| 8k, batch 1 | 36.3 GiB | 21.5 GiB | −41% |
+| 16k, batch 1 | 62.6 GiB | 25.3 GiB | −60% |
+| 32k, batch 1 | 115.5 GiB | 34.1 GiB | −70.5% (−81.4 GiB) |
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/opt_meta_bench.py --max-length 32768 --batch-size 1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+One B200, a CUDA build of PyTorch and Triton, about 120 GB of free device memory at the 32k baseline point. The
+command measures both arms at 1k, 2k, 4k, 8k, 16k and 32k in turn and prints the step time, the peak allocated
+and reserved memory, and the loss delta at each point. `run.minutes` is null: the full sweep was not timed on the
+judging host.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing from another team. The fused path uses Halo's existing Liger-Kernel integration
+([linkedin/Liger-Kernel](https://github.com/linkedin/Liger-Kernel)), which is a dependency of Halo rather than
+reused work from another submission.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+- This manifest holds batch-1 points at 8k, 16k and 32k only. `run.command` also prints 1k, 2k and 4k, and the
+  largest-batch points are missing entirely, where `sft-step-time` asks for 1k, 2k, 4k, 8k, 16k and 32k at batch
+  1 and at the largest batch that fits.
+- Measured on B200 only, at batch 1, in bf16. Muse Spark has no measured point; it gets the same fused path but
+  the saving there is the logits plane of an 816B-parameter MoE, which we did not run.
+- The adaptive checkpointing plan and the 256-slot route-sort tile are part of the branch but are not in these
+  numbers: `opt_meta_bench.py` builds its own model with full checkpointing and runs no MoE routing, so the
+  benchmark measures the fused loss alone. No adaptive-GC or tile number is claimed.
+- The 256-slot tile is unconditional, not gated on the architecture, and Hopper is untested: on H100 the same
+  tile applies.
+- The fused arm is a Triton kernel and needs CUDA. On CPU, or where Triton is unavailable, the unfused loss stays.
+- The win scales with the vocabulary and the sequence length, since it removes the `[B*S, vocab]` plane; at 1k it
+  is small.
+- The benchmarked model is a scaled Muse Glimmer in the release layout, not the 30B checkpoint itself.
+- Results are ranked per GPU type, and only B200 was measured.
 
 ## Acknowledgment
 

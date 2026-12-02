@@ -31,7 +31,7 @@ track: "opt-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused softcap cross-entropy for Muse Glimmer & Muse Spark + SM100 moe_route_sort 256-slot tiles"
+title: "Fused softcap cross-entropy for Muse Glimmer & Muse Spark, SM100 256-slot tiles, adaptive gradient checkpointing"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >
@@ -44,7 +44,9 @@ description: >
   for vocabulary cuts, and added causal_lm + flce_default to both Muse family specs so training
   defaults to the fused path. Additionally, we reduced the moe_route_sort block slots from 1024
   to 256, filling all 148 SMs on Blackwell (B200/B300) and cutting per-block bitonic sort register
-  pressure by 4x.
+  pressure by 4x. Finally, Halo's per-layer greedy adaptive gradient checkpointing reaches the
+  trainer: after one fully checkpointed measuring step it leaves the cheapest-bytes-per-layer
+  un-checkpointed while the predicted peak fits the memory budget, instead of recomputing every layer.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -64,7 +66,7 @@ base_commit: "3a2f14edf675a35eb8330a781918df6909521524"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "scripts/benchmarks/opt_meta_bench.py"       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/opt_meta_bench.py --max-length 32768 --batch-size 1"       # ONE command that reproduces your result
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "B200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -78,18 +80,21 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "peak allocated GPU memory of one SFT step"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "GiB"
+  baseline: 115.5    # headline number WITHOUT your change (base commit, or the base model)
+  value: 34.1       # the same WITH it
+  repeats: 5     # how many times you measured each side. At least 3.
+  seed: 1234
+  conditions: "one B200, a scaled Muse Glimmer in the release layout (16 text layers, hidden 4096, 202k vocabulary, final_logit_softcapping=20.0), batch 1, bf16, SDPA, full gradient checkpointing on both arms, mean of 5 timed steps after 3 warm-up steps, model seed 42; the baseline arm materializes the full [B*S, vocab] logits plane, which is all base_commit can do for a softcapped model; the worst loss delta between the two arms over the measured points is 1.53e-05"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+    - {label: "seq 8k, batch 1, peak allocated GiB", baseline: 36.3, value: 21.5}
+    - {label: "seq 16k, batch 1, peak allocated GiB", baseline: 62.6, value: 25.3}
+    - {label: "seq 32k, batch 1, peak allocated GiB", baseline: 115.5, value: 34.1}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,9 +107,9 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "synthetic fixed-length random token ids (torch.randint, seed 1234)"
+  subset: "none"
+  dataset_reason: "the memory this change removes is the [B*S, vocab] logits plane and the step's activations, which depend on the shape of the row and not on its text, so the harness uses random ids to keep every point bit-identical across the two arms; no FineWeb text is read"
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -167,8 +172,8 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "run.command measures both arms at 1k..32k, so a rerun also prints the 1k, 2k and 4k points that this manifest does not hold: only the three recorded points are in result.points."
+limitations: "Measured on B200 at batch 1 only; Muse Spark has no measured point. The largest-batch points and the 1k, 2k and 4k points of sft-step-time are missing from result.points. The adaptive checkpointing plan and the 256-slot route-sort tile are in the branch but this benchmark builds its own model with full checkpointing and runs no MoE routing, so it measures the fused loss alone and claims no adaptive-GC or tile number. The 256-slot tile is not gated on the architecture, and Hopper is untested. The fused arm needs CUDA: on CPU the unfused loss stays. The win scales with vocabulary and sequence length. The benchmark model is a scaled Muse Glimmer in the release layout, not the 30B checkpoint."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
