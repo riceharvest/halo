@@ -82,7 +82,7 @@ result:
   value: 0.24       # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "CPU smoke measurement on synthetic Mistral-Small-4-shaped FP8 checkpoint (109M params, 0 GiB extra disk vs 208 MiB offline conversion, SHA-256 bit-identical); GPU B300 measurement pending"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "CPU smoke measurement on synthetic Mistral-Small-4-shaped FP8 checkpoint (109M params, 0 GiB extra disk vs 208 MiB offline conversion, SHA-256 bit-identical on all 20 tensors); no GPU measurement yet"    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -104,7 +104,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: ""
   subset: ""
-  dataset_reason: ""
+  dataset_reason: "No dataset is read, because the measurement loads weights. The benchmark builds a synthetic FP8 checkpoint shaped like the model in a temporary directory, loads it twice, and deletes it."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -168,7 +168,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "The measured runs are a synthetic checkpoint, not the release, so they say nothing about how the real shards load from disk. No GPU was available to measure on: the pinned prefetch and the overlap on a copy stream are checked by reading the code only, and run.hardware is empty for that reason. run.command names a script this branch adds, so it cannot be replayed on base_commit; the script measures both sides in one process. The moe_route_sort tile change is untimed. An FP8 checkpoint whose scale layout matches neither a per-tensor scalar, a per-expert 1-D scale, a 2-D block grid nor a 3-D block grid is refused with an error."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
