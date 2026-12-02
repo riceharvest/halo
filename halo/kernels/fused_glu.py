@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 # ``HALO_FUSED_GLU=0`` runs every combine eagerly on CUDA too, for a GPU where a GLU kernel fails to build.
 _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
+# ``HALO_PACKED_GLU_LINEAR=0`` keeps separate ``gate_proj(x)`` and ``up_proj(x)`` GEMMs in fused GLU MLPs.
+_PACKED_GLU_LINEAR_ENABLED = env_flag("HALO_PACKED_GLU_LINEAR", True)
 
 _SILU = 0
 _GELU_TANH = 1
@@ -301,6 +303,84 @@ class _FusedPackedGLU(torch.autograd.Function):
 
 def fused_glu_enabled() -> bool:
     return _FUSED_GLU_ENABLED
+
+
+def packed_glu_linear_enabled() -> bool:
+    return _PACKED_GLU_LINEAR_ENABLED
+
+
+class _PackedGateUpLinear(torch.autograd.Function):
+    """Fused ``[gate | up]`` linear projection over two separate ``nn.Linear`` weights ``[I, H]`` without retaining
+    the concatenated ``[2I, H]`` weight buffer across forward and backward.
+
+    Forward: one ``cat`` + one GEMM (reads ``x`` once instead of twice), freeing the packed weight immediately.
+    Backward: one dgrad GEMM (replacing two dgrad GEMMs + an elementwise add) and one wgrad GEMM split back to
+    ``dgate_w`` and ``dup_w``.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, gate_w: torch.Tensor, up_w: torch.Tensor) -> torch.Tensor:
+        orig_x_dtype, orig_gw_dtype, orig_uw_dtype = x.dtype, gate_w.dtype, up_w.dtype
+        if torch.is_autocast_enabled(x.device.type):
+            compute_dtype = torch.get_autocast_dtype(x.device.type)
+            x_c = x.to(compute_dtype)
+            gw_c = gate_w.to(compute_dtype)
+            uw_c = up_w.to(compute_dtype)
+        else:
+            x_c, gw_c, uw_c = x, gate_w, up_w
+
+        w_cat = torch.cat((gw_c, uw_c), dim=0)
+        out = torch.nn.functional.linear(x_c, w_cat)
+
+        need_x, need_gw, need_uw = ctx.needs_input_grad
+        ctx.save_for_backward(
+            x_c if (need_gw or need_uw) else None,
+            gate_w if need_x else None,
+            up_w if need_x else None,
+        )
+        ctx.orig_dtypes = (orig_x_dtype, orig_gw_dtype, orig_uw_dtype)
+        ctx.gate_out_features = gate_w.shape[0]
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, gate_w, up_w = ctx.saved_tensors
+        orig_x_dtype, orig_gw_dtype, orig_uw_dtype = ctx.orig_dtypes
+        need_x, need_gw, need_uw = ctx.needs_input_grad
+
+        grad_x = grad_gw = grad_uw = None
+        g_dtype = grad_out.dtype
+
+        if need_x:
+            w_cat = torch.cat((gate_w.to(g_dtype), up_w.to(g_dtype)), dim=0)
+            grad_x = torch.matmul(grad_out, w_cat)
+            if grad_x.dtype != orig_x_dtype:
+                grad_x = grad_x.to(orig_x_dtype)
+
+        if need_gw or need_uw:
+            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+            x_2d = x_c.to(g_dtype).reshape(-1, x_c.shape[-1])
+            mid = ctx.gate_out_features
+            if need_gw and need_uw:
+                grad_w_cat = torch.matmul(go_2d.transpose(0, 1), x_2d)
+                grad_gw = grad_w_cat[:mid]
+                grad_uw = grad_w_cat[mid:]
+            elif need_gw:
+                grad_gw = torch.matmul(go_2d[:, :mid].transpose(0, 1), x_2d)
+            else:
+                grad_uw = torch.matmul(go_2d[:, mid:].transpose(0, 1), x_2d)
+
+            if grad_gw is not None and grad_gw.dtype != orig_gw_dtype:
+                grad_gw = grad_gw.to(orig_gw_dtype)
+            if grad_uw is not None and grad_uw.dtype != orig_uw_dtype:
+                grad_uw = grad_uw.to(orig_uw_dtype)
+
+        return grad_x, grad_gw, grad_uw
+
+
+def packed_gate_up_linear(x: torch.Tensor, gate_weight: torch.Tensor, up_weight: torch.Tensor) -> torch.Tensor:
+    """Compute ``[F.linear(x, gate_weight) | F.linear(x, up_weight)]`` as a single packed GEMM."""
+    return _PackedGateUpLinear.apply(x, gate_weight, up_weight)
 
 
 @dataclass(frozen=True)

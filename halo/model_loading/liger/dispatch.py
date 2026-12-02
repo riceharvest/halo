@@ -342,9 +342,13 @@ def _run_resolved_applier(
     warns, as ``use_liger_kernel`` defaults on, and raises when a specific kernel was requested."""
     resolved_type, apply_fn = _resolve_applier(model_type, fallback_model_type)
     # Resolved through a multimodal wrapper's text tower: the fused loss patches the tower's `*ForCausalLM`, which that
-    # model never instantiates, so it would report as applied while the logits plane materializes.
-    wrapper_head = apply_fn is not None and resolved_type != model_type
-    if wrapper_head:
+    # model never instantiates, so it would report as applied while the logits plane materializes — unless the spec
+    # explicitly patches the wrapper class too (`wrapper_causal_lm=True`).
+    resolved_via_text_config = apply_fn is not None and resolved_type != model_type
+    wrapper_head = resolved_via_text_config and not (
+        isinstance(apply_fn, LigerApplier) and apply_fn.spec.wrapper_causal_lm
+    )
+    if resolved_via_text_config:
         suffix = " (toolkit applier)" if resolved_type in _TOOLKIT_LIGER_APPLIERS else ""
         if is_global_main_process():
             logger.info(

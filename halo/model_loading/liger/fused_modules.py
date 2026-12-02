@@ -12,7 +12,12 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
-from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_glu import (
+    GluCombine,
+    packed_gate_up_linear,
+    packed_glu_linear_enabled,
+    resolve_fused_glu_mul,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -164,9 +169,37 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
+def _can_pack_gate_up(gate_proj: nn.Module, up_proj: nn.Module, glu_mul: object) -> bool:
+    """True when ``gate_proj`` and ``up_proj`` are plain, bias-free, hook-free ``nn.Linear`` layers with matching
+    plain-tensor weights that can share a single packed ``[gate | up]`` GEMM and in-place :meth:`GluCombine.packed`."""
+    if not (packed_glu_linear_enabled() and isinstance(glu_mul, GluCombine)):
+        return False
+    if type(gate_proj) is not nn.Linear or type(up_proj) is not nn.Linear:
+        return False
+    if gate_proj.bias is not None or up_proj.bias is not None:
+        return False
+    if (
+        gate_proj._forward_hooks
+        or up_proj._forward_hooks
+        or gate_proj._forward_pre_hooks
+        or up_proj._forward_pre_hooks
+    ):
+        return False
+    gate_w, up_w = gate_proj.weight, up_proj.weight
+    if type(gate_w.data) is not torch.Tensor or type(up_w.data) is not torch.Tensor:
+        return False
+    return gate_w.shape == up_w.shape and gate_w.device == up_w.device
+
+
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
-    """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
+    """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel. When ``gate_proj`` and
+    ``up_proj`` are plain bias-free ``nn.Linear``s, packs their weights for one forward/backward GEMM and feeds the
+    result into :meth:`GluCombine.packed` in place, preserving checkpoint weight names, FSDP2, PEFT and DTensor."""
+    glu_mul = getattr(self, _GLU_MUL_ATTR)
+    if _can_pack_gate_up(self.gate_proj, self.up_proj, glu_mul):
+        gate_up = packed_gate_up_linear(x, self.gate_proj.weight, self.up_proj.weight)
+        return self.down_proj(glu_mul.packed(gate_up))
+    return self.down_proj(glu_mul(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_mlp_class(original: type) -> type:

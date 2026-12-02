@@ -31,10 +31,10 @@ track: "opt-gemma"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused softcap cross-entropy + SM100 256-slot MoE sort + per-layer greedy adaptive GC for Gemma 4"
+title: "Packed dense GEGLU + Gemma4ForConditionalGeneration fused softcap CE + SM100 256-slot sort + adaptive GC"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Three optimisations for Gemma 4 26B A4B: (1) SM100 256-slot MoE route-sort tiles fill all 148 Blackwell SMs and cut register pressure 4x; (2) toolkit-side fused Liger cross-entropy with final_logit_softcapping prevents 256k logit materialisation during training; (3) per-layer greedy adaptive gradient checkpointing maximises memory headroom."
+description: "Five optimisations for Gemma 4 26B A4B: (1) forward-only packed gate|up linear GEMM + in-place Triton _FusedPackedGLU (tanh-GEGLU) for Gemma4TextMLP without retaining a concatenated weight copy; (2) toolkit-side fused Liger cross-entropy with final_logit_softcapping wired onto both Gemma4ForCausalLM and Gemma4ForConditionalGeneration so the 262k logit plane never materialises; (3) SM100 256-slot MoE route-sort tiles; (4) grouped_mm saved-tensor guard avoiding unnecessary activation retention when weights are frozen; (5) per-layer greedy adaptive gradient checkpointing."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -156,7 +156,4 @@ limitations: ""     # free form: where it does not help, what it costs, what you
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "google/gemma-4-26B-A4B-it", reference_row: "gemma4-26b-a4b-sft-ep2"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
- model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {model: "google/gemma-4-26B-A4B-it", reference_row: "gemma4-26b-a4b-sft-ep2"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "google/gemma-4-26B-A4B-it", reference_row: "gemma4-26b-a4b-sft-ep2"}

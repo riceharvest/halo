@@ -184,5 +184,176 @@ def test_gptoss_glu_combine_name_follows_the_switch(monkeypatch):
     assert layer._glu_combine_name() == "eager"
 
 
+def _real_gemma4_mlp() -> nn.Module:
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextMLP
+
+    config = Gemma4TextConfig(
+        vocab_size=64,
+        hidden_size=H,
+        intermediate_size=2 * M,
+        moe_intermediate_size=M,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_experts=E,
+        num_experts_per_tok=K,
+    )
+    torch.manual_seed(0)
+    return Gemma4TextMLP(config, layer_idx=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_gemma4_dense_mlp_packed_geglu_matches_eager_forward_and_backward(dtype, monkeypatch):
+    """``Gemma4TextMLP`` patched via Liger uses packed ``[gate | up]`` linear + ``GluCombine.gelu_tanh().packed``,
+    preserving parameter names and matching the unpatched forward and backward."""
+    import copy
+
+    from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+    from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
+
+    ref_mlp = _real_gemma4_mlp().to(dtype)
+    fused_mlp = copy.deepcopy(ref_mlp)
+    spec = next(s for s in LIGER_FAMILY_SPECS if "gemma4_text" in s.model_types)
+    apply_fused_modules_to_model(fused_mlp, spec, {"geglu": True})
+
+    # Checkpoint parameter names stay untouched.
+    assert list(fused_mlp.state_dict().keys()) == list(ref_mlp.state_dict().keys())
+
+    # Confirm the packed linear + packed GEGLU path actually fires.
+    packed_calls = []
+    real_packed = GluCombine.packed
+    monkeypatch.setattr(GluCombine, "packed", lambda self, gu: packed_calls.append(self) or real_packed(self, gu))
+
+    torch.manual_seed(1)
+    x_ref = torch.randn(2, 5, H, dtype=dtype, requires_grad=True)
+    x_fused = x_ref.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(2, 5, H, dtype=dtype)
+
+    y_ref = ref_mlp(x_ref)
+    y_fused = fused_mlp(x_fused)
+    assert packed_calls == [GluCombine.gelu_tanh()]
+
+    y_ref.backward(grad_out)
+    y_fused.backward(grad_out)
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(y_fused, y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_fused.grad, x_ref.grad, atol=atol, rtol=rtol)
+    for name, ref_p in ref_mlp.named_parameters():
+        fused_p = dict(fused_mlp.named_parameters())[name]
+        assert fused_p.grad.is_contiguous()
+        torch.testing.assert_close(fused_p.grad, ref_p.grad, atol=atol, rtol=rtol)
+
+
+def test_gemma4_dense_mlp_packed_geglu_autocast_fp32_master_weights():
+    """Under CPU bf16 autocast with fp32 weights, gradients return in fp32 and match eager ``F.linear``."""
+    import copy
+
+    from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+    from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
+
+    ref_mlp = _real_gemma4_mlp().float()
+    fused_mlp = copy.deepcopy(ref_mlp)
+    spec = next(s for s in LIGER_FAMILY_SPECS if "gemma4_text" in s.model_types)
+    apply_fused_modules_to_model(fused_mlp, spec, {"geglu": True})
+
+    torch.manual_seed(2)
+    x_ref = torch.randn(2, 4, H, dtype=torch.float32, requires_grad=True)
+    x_fused = x_ref.detach().clone().requires_grad_(True)
+
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        y_ref = ref_mlp(x_ref)
+        y_fused = fused_mlp(x_fused)
+    y_ref.float().sum().backward()
+    y_fused.float().sum().backward()
+
+    assert y_fused.dtype == y_ref.dtype == torch.bfloat16
+    assert fused_mlp.gate_proj.weight.grad.dtype == torch.float32
+    assert fused_mlp.up_proj.weight.grad.dtype == torch.float32
+    torch.testing.assert_close(y_fused, y_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(x_fused.grad, x_ref.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(fused_mlp.gate_proj.weight.grad, ref_mlp.gate_proj.weight.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(fused_mlp.up_proj.weight.grad, ref_mlp.up_proj.weight.grad, atol=2e-2, rtol=2e-2)
+
+
+def test_packed_gate_up_linear_fallbacks_and_partial_grads(monkeypatch):
+    """Non-plain linears (hooks, bias, wrapped PEFT modules) and ``HALO_PACKED_GLU_LINEAR=0`` fall back cleanly,
+    and partial ``requires_grad`` combinations compute exact gradients."""
+    from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+    from halo.model_loading.liger.fused_modules import _can_pack_gate_up, apply_fused_modules_to_model
+
+    mlp = _real_gemma4_mlp()
+    spec = next(s for s in LIGER_FAMILY_SPECS if "gemma4_text" in s.model_types)
+    apply_fused_modules_to_model(mlp, spec, {"geglu": True})
+    assert _can_pack_gate_up(mlp.gate_proj, mlp.up_proj, GluCombine.gelu_tanh())
+
+    # Env flag off
+    monkeypatch.setattr(fused_glu, "_PACKED_GLU_LINEAR_ENABLED", False)
+    assert not _can_pack_gate_up(mlp.gate_proj, mlp.up_proj, GluCombine.gelu_tanh())
+    monkeypatch.setattr(fused_glu, "_PACKED_GLU_LINEAR_ENABLED", True)
+
+    # Forward hook attached
+    handle = mlp.gate_proj.register_forward_hook(lambda m, i, o: o)
+    assert not _can_pack_gate_up(mlp.gate_proj, mlp.up_proj, GluCombine.gelu_tanh())
+    handle.remove()
+    assert _can_pack_gate_up(mlp.gate_proj, mlp.up_proj, GluCombine.gelu_tanh())
+
+    # Biased linear or subclass (like PEFT LoraLayer)
+    biased = nn.Linear(H, 2 * M, bias=True)
+    assert not _can_pack_gate_up(biased, mlp.up_proj, GluCombine.gelu_tanh())
+
+    class _WrappedLinear(nn.Linear):
+        pass
+
+    wrapped = _WrappedLinear(H, 2 * M, bias=False)
+    assert not _can_pack_gate_up(wrapped, mlp.up_proj, GluCombine.gelu_tanh())
+
+    # Partial requires_grad combinations on packed_gate_up_linear
+    for req_x, req_g, req_u in [(True, False, False), (False, True, False), (False, False, True), (False, True, True)]:
+        torch.manual_seed(3)
+        x = torch.randn(3, H, requires_grad=req_x)
+        gw = torch.randn(2 * M, H, requires_grad=req_g)
+        uw = torch.randn(2 * M, H, requires_grad=req_u)
+        out = fused_glu.packed_gate_up_linear(x, gw, uw)
+        expected = torch.cat((F.linear(x, gw), F.linear(x, uw)), dim=-1)
+        torch.testing.assert_close(out, expected)
+        grad_out = torch.randn_like(out)
+        inputs = [t for t, req in ((x, req_x), (gw, req_g), (uw, req_u)) if req]
+        got_grads = torch.autograd.grad(out, inputs, grad_out)
+        ref_grads = torch.autograd.grad(expected, inputs, grad_out)
+        for g, r in zip(got_grads, ref_grads, strict=True):
+            torch.testing.assert_close(g, r)
+
+
+def test_grouped_mm_saves_only_tensors_needed_for_backward(monkeypatch):
+    """``_GroupedMMFunction`` skips saving ``mat_a`` when weights are frozen and skips ``mat_b`` when input is."""
+    from halo.kernels import grouped_mm as gmm_mod
+
+    saved_records: list[tuple] = []
+
+    class _FakeCtx:
+        def __init__(self, needs):
+            self.needs_input_grad = needs
+
+        def save_for_backward(self, *tensors):
+            saved_records.append(tensors)
+
+    monkeypatch.setattr(gmm_mod.F, "grouped_mm", lambda a, b, offs=None: a)
+    a, b, offs = torch.randn(4, 8), torch.randn(2, 8, 8), torch.tensor([2, 4], dtype=torch.int32)
+
+    for needs, expect_a, expect_b in [
+        ((True, False, False), False, True),
+        ((False, True, False), True, False),
+        ((True, True, False), True, True),
+        ((False, False, False), False, False),
+    ]:
+        saved_records.clear()
+        gmm_mod._GroupedMMFunction.forward(_FakeCtx(needs), a, b, offs)
+        sa, sb, so = saved_records[0]
+        assert (sa is not None) == expect_a
+        assert (sb is not None) == expect_b
+        assert so.dtype == torch.int32
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

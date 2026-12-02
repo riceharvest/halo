@@ -35,8 +35,11 @@ FAMILIES = {
 
 def _torch_fused_loss(hidden_states, lm_head_weight, labels, hidden_size, shift_labels=None, **kwargs):
     """``LigerForCausalLMLoss``'s contraction on any device."""
+    softcap = kwargs.pop("final_logit_softcapping", None)
     logits = hidden_states.reshape(-1, hidden_size) @ lm_head_weight.T
     logits = logits.view(*hidden_states.shape[:-1], -1)
+    if softcap is not None:
+        logits = torch.tanh(logits / softcap) * softcap
     return ForCausalLMLoss(logits, labels, vocab_size=logits.shape[-1], shift_labels=shift_labels, **kwargs)
 
 
@@ -76,15 +79,50 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
 
 def test_fused_loss_supports_a_softcapped_head(monkeypatch):
     """The fused loss passes ``final_logit_softcapping`` into LigerForCausalLMLoss and matches the native head."""
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
+    from transformers.models.gemma4 import Gemma4ForCausalLM, Gemma4TextConfig
+
+    torch.manual_seed(0)
+    cfg = Gemma4TextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        global_head_dim=8,
+        final_logit_softcapping=30.0,
+    )
+    model = Gemma4ForCausalLM(cfg).train()
+    spec = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4_text" in spec.model_types)
+    apply_fused_modules_to_model(model, spec, {"fused_linear_cross_entropy": True})
+    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", _torch_fused_loss)
     assert model.config.final_logit_softcapping == 30.0
     input_ids, labels = _batch(model)
-    # The fused forward runs without error and matches the native forward's loss
     with torch.no_grad():
         native = type(model).forward(model, input_ids=input_ids, labels=labels)
         fused = model(input_ids=input_ids, labels=labels)
     assert fused.logits is None, "the forward did not take the fused path"
     torch.testing.assert_close(fused.loss, native.loss)
+
+
+def test_gemma4_wrapper_enables_fused_softcap_loss_via_dispatch(monkeypatch):
+    """``Gemma4ForConditionalGeneration`` (``model_type='gemma4'``) is listed in ``causal_lm`` with
+    ``wrapper_causal_lm=True``, so Liger dispatch enables fused softcap CE instead of forcing it off."""
+    from halo.model_loading.liger import dispatch
+    from halo.model_loading.liger.applier import LigerApplier
+
+    text_cfg = types.SimpleNamespace(model_type="gemma4_text")
+    wrapper_cfg = types.SimpleNamespace(model_type="gemma4", text_config=text_cfg, get_text_config=lambda: text_cfg)
+    calls: list[dict] = []
+    # Record the call on the class without mutating ``transformers.models.gemma4.modeling_gemma4`` process-wide.
+    monkeypatch.setattr(LigerApplier, "__call__", lambda self, **kw: calls.append(kw) or [])
+    applied = dispatch.apply_liger_kernel(wrapper_cfg, None)
+    assert applied is not None
+    assert applied["fused_linear_cross_entropy"] is True
+    assert applied["cross_entropy"] is False
+    assert applied["geglu"] is True
+    assert calls == [applied]
 
 
 def test_fused_loss_supports_a_vocabulary_cut(monkeypatch):

@@ -57,6 +57,9 @@ class LigerFamilySpec:
     rope: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
+    # True when `causal_lm` also patches the family's multimodal wrapper class (e.g. `Gemma4ForConditionalGeneration`),
+    # so resolving through `text_config` still engages fused linear cross-entropy instead of forcing it off.
+    wrapper_causal_lm: bool = False
     # The class names that identify a `trust_remote_code` modeling module once transformers loads it,
     # every class a role names included. Empty for a family that only loads from transformers.
     remote_classes: tuple[str, ...] = ()
@@ -86,6 +89,8 @@ class LigerFamilySpec:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
+        if self.wrapper_causal_lm and not self.causal_lm:
+            raise ValueError(f"LigerFamilySpec for {self.model_types} declares wrapper_causal_lm but no causal_lm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_casting_mode="
@@ -274,8 +279,9 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
-        causal_lm=("Gemma4ForCausalLM",),
+        causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"),
         flce_default=True,
+        wrapper_causal_lm=True,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm", "fused_linear_cross_entropy"),
     ),
