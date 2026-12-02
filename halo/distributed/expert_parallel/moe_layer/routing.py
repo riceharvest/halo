@@ -29,6 +29,9 @@ class EPRoutingMixin:
     _forced_cursor: int
     _forced_consumed_total: int
     _replay_flip_counts: torch.Tensor | None
+    # The unbiased softmax the running bias-path route selected on, ``(logits, probs)``, for its gate-weight gather;
+    # populated only while a route runs, so no probs outlive the forward that made them.
+    _route_probs: tuple[torch.Tensor, torch.Tensor] | None = None
     # The family router's gate weights at given top-k indices, which routing replay re-derives live.
     _gate_weights_at: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -107,16 +110,28 @@ class EPRoutingMixin:
             logger.info(f"{type(self).__name__}: FP32 router (compute stays BF16)")
 
     def _biased_route(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(indices, weights)``: :meth:`_biased_topk`, gated by the family router's own :meth:`_gate_weights_at`."""
-        indices = self._biased_topk(router_logits)
-        return indices, self._gate_weights_at(router_logits, indices)
+        """``(indices, weights)``: :meth:`_biased_topk`, gated by the family router's own :meth:`_gate_weights_at`,
+        which gathers the softmax this selection already computed rather than running it a second time."""
+        selection_probs: list[torch.Tensor] = []
+        indices = self._biased_topk(router_logits, selection_probs)
+        self._route_probs = (router_logits, selection_probs[0]) if selection_probs else None
+        try:
+            return indices, self._gate_weights_at(router_logits, indices)
+        finally:
+            self._route_probs = None
 
     def _softmax_gate_weights_at(
         self, router_logits: torch.Tensor, indices: torch.Tensor, *, normalize: bool
     ) -> torch.Tensor:
         """Softmax-over-all-experts gate weights at ``indices``, renormalized when ``normalize`` (each family
-        passes its router's own rule, so a rename raises instead of flipping the renorm)."""
-        probs = F.softmax(router_logits, dtype=torch.float, dim=-1)
+        passes its router's own rule, so a rename raises instead of flipping the renorm). The probs are the
+        unbalanced ones the balancing bias never touched, reused when this route's selection computed them."""
+        selected = self._route_probs
+        probs = (
+            selected[1]
+            if selected is not None and selected[0] is router_logits
+            else F.softmax(router_logits, dtype=torch.float, dim=-1)
+        )
         weights = probs.gather(-1, indices)
         if normalize:
             weights = self._renormalize_topk_weights(weights)
@@ -139,9 +154,10 @@ class EPRoutingMixin:
         """Top-k indices on :meth:`_selection_scores`, the biased copy of ``scores``; the replay is the caller's."""
         return torch.topk(self._selection_scores(scores), self.top_k, dim=-1, sorted=False)[1]
 
-    def _biased_topk(self, logits: torch.Tensor) -> torch.Tensor:
+    def _biased_topk(self, logits: torch.Tensor, selection_probs: list[torch.Tensor] | None = None) -> torch.Tensor:
         """Top-k indices on the softmax probs plus the transient balancing bias: selection only, so a zero
-        bias reproduces the unbalanced route."""
+        bias reproduces the unbalanced route. ``selection_probs`` receives that softmax where the caller gathers
+        gate weights from it afterwards, keeping a route to one full softmax."""
         bias = self._transient_balancing_bias(logits)
         if bias is None:
             # Native-adoption mode (GptOss ``router.bias``): the bias is inside the logits, so select on raw logits as
@@ -150,6 +166,8 @@ class EPRoutingMixin:
             _, indices = torch.topk(logits.detach(), self.top_k, dim=-1)
         else:
             probs = F.softmax(logits.float(), dim=-1)
+            if selection_probs is not None:
+                selection_probs.append(probs)
             _, indices = torch.topk(probs.detach() + bias, self.top_k, dim=-1)
         return self._apply_routing_replay(indices)
 

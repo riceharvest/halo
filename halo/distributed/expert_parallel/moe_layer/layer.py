@@ -28,7 +28,8 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
+# Opt-in overlap of a block's independent compute leg (a shared expert, Gemma4's dense MLP) with the latency-bound
+# dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
@@ -229,6 +230,13 @@ class EPMoELayerBase(
         self._upcast_router_to_fp32()
         self._upcast_experts_to_fp32()
         self._install_gradient_sync_hooks()
+        if _SHARED_OVERLAP_ENABLED:
+            self._install_block_overlap()
+
+    def _install_block_overlap(self) -> None:
+        """Install a forward for the block holding this layer, where the block runs a leg of its own beside the
+        dispatch. Reached only under ``HALO_EP_SHARED_OVERLAP``; a family whose block runs nothing beside it keeps the
+        default."""
 
     def _resident_device(self) -> torch.device:
         """A layer materialized on CPU stays for the trainer to move; one with no real device goes to this rank's."""
@@ -275,6 +283,33 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    def _dispatch_compute_combine_beside(
+        self,
+        side_fn: Callable[[], torch.Tensor],
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(routed, side_fn())``: dispatch -> expert compute -> combine on the current stream with ``side_fn()``
+        beside it on the device's side stream, joined before the return so the caller composes either. The join
+        records the side stream on the current one, so the allocator keeps a tensor the caller goes on to read."""
+        if not (_SHARED_OVERLAP_ENABLED and flat.is_cuda):
+            return self._dispatch_compute_combine(flat, experts, weights, input_dtype), side_fn()
+
+        idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
+        if idx not in _shared_overlap_streams:
+            _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
+        side = _shared_overlap_streams[idx]
+        current = torch.cuda.current_stream()
+        side.wait_stream(current)
+        with torch.cuda.stream(side):
+            beside = side_fn()
+        routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
+        current.wait_stream(side)
+        beside.record_stream(current)
+        return routed, beside
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -288,23 +323,8 @@ class EPMoELayerBase(
         input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
-            idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
-            if idx not in _shared_overlap_streams:
-                _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
-            side = _shared_overlap_streams[idx]
-            current = torch.cuda.current_stream()
-            side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            current.wait_stream(side)
-            shared.record_stream(current)  # keep the side-stream tensor alive for the add
-            return routed + shared
-
-        routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return routed + shared_fn()
+        routed, shared = self._dispatch_compute_combine_beside(shared_fn, flat, experts, weights, input_dtype)
+        return routed.view(*orig_shape) + shared
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
