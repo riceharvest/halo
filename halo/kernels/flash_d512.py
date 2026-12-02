@@ -137,6 +137,7 @@ def _forward_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    N_CHUNKS: tl.constexpr = 4,
 ):
     """One program per (query tile, query head, batch row). ``QK^T`` accumulates one ``BM x BN`` fp32 tile over the head
     chunks and ``P@V`` one ``BM x CHUNK`` tile per chunk, so the widest accumulator any program holds is one chunk."""
@@ -170,7 +171,7 @@ def _forward_kernel(
         else:
             allowed = in_keys[None, :] & (keys[None, :] <= rows[:, None]) & in_rows[:, None]
         scores = tl.zeros((BM, BN), tl.float32)
-        for chunk in tl.static_range(0, CHUNKS):
+        for chunk in tl.static_range(0, N_CHUNKS):
             dims = chunk * CHUNK + lane
             query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
             key = tl.load(k_base + keys[:, None] * kss + dims[None, :], mask=in_keys[:, None], other=0.0)
@@ -182,7 +183,7 @@ def _forward_kernel(
         probabilities = tl.where(allowed, tl.exp(scaled - new_max[:, None]), 0.0)
         running_sum = running_sum * decay + tl.sum(probabilities, 1)
         weights = probabilities.to(V.dtype.element_ty)
-        for chunk in tl.static_range(0, CHUNKS):
+        for chunk in tl.static_range(0, N_CHUNKS):
             dims = chunk * CHUNK + lane
             value = tl.load(v_base + keys[:, None] * vss + dims[None, :], mask=in_keys[:, None], other=0.0)
             if chunk == 0:
@@ -195,7 +196,7 @@ def _forward_kernel(
                 accumulator3 = tl.dot(weights, value, accumulator3 * decay[:, None], input_precision="ieee")
         running_max = new_max
     normalizer = tl.maximum(running_sum, 1.0e-20)
-    for chunk in tl.static_range(0, CHUNKS):
+    for chunk in tl.static_range(0, N_CHUNKS):
         if chunk == 0:
             output = accumulator0
         elif chunk == 1:
@@ -264,6 +265,7 @@ def _backward_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    N_CHUNKS: tl.constexpr = 4,
 ):
     """The adjoint, one program per (query tile, query head, batch row): dQ lands in its own tile, and dK/dV accumulate
     in fp32 with atomics, since a K/V head sums the gradients of the query heads that group over it."""
@@ -287,7 +289,7 @@ def _backward_kernel(
     grad_query1 = tl.zeros((BM, CHUNK), tl.float32)
     grad_query2 = tl.zeros((BM, CHUNK), tl.float32)
     grad_query3 = tl.zeros((BM, CHUNK), tl.float32)
-    for chunk in tl.static_range(0, CHUNKS):
+    for chunk in tl.static_range(0, N_CHUNKS):
         dims = chunk * CHUNK + lane
         output = tl.load(
             O + batch * osb + head * osh + rows[:, None] * oss + dims[None, :], mask=in_rows[:, None], other=0.0
@@ -309,7 +311,7 @@ def _backward_kernel(
             allowed = in_keys[None, :] & (keys[None, :] <= rows[:, None]) & in_rows[:, None]
         scores = tl.zeros((BM, BN), tl.float32)
         grad_probabilities = tl.zeros((BM, BN), tl.float32)
-        for chunk in tl.static_range(0, CHUNKS):
+        for chunk in tl.static_range(0, N_CHUNKS):
             dims = chunk * CHUNK + lane
             query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
             key = tl.load(k_base + keys[:, None] * kss + dims[None, :], mask=in_keys[:, None], other=0.0)
@@ -321,7 +323,7 @@ def _backward_kernel(
             grad_probabilities = tl.dot(grad_output, tl.trans(value), grad_probabilities, input_precision="ieee")
         probabilities = tl.where(allowed, tl.exp(scores * scale - lse[:, None]), 0.0)
         grad_scores = probabilities * (grad_probabilities - delta[:, None]) * scale
-        for chunk in tl.static_range(0, CHUNKS):
+        for chunk in tl.static_range(0, N_CHUNKS):
             dims = chunk * CHUNK + lane
             query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
             key = tl.load(k_base + keys[:, None] * kss + dims[None, :], mask=in_keys[:, None], other=0.0)
@@ -349,7 +351,7 @@ def _backward_kernel(
                 mask=in_keys[:, None],
                 sem="relaxed",
             )
-    for chunk in tl.static_range(0, CHUNKS):
+    for chunk in tl.static_range(0, N_CHUNKS):
         if chunk == 0:
             grad_query = grad_query0
         elif chunk == 1:
