@@ -116,6 +116,14 @@ There the term would silently leave the objective, so use `moe_balancing: bias_u
 forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits
 reach the output as they do unfused.
 
+Every chunk of that forward re-reads the head's weight and its fp32 weight gradient, and Liger's `chunk_mem_const`
+default of 1 is a memory floor rather than a size: at `V=262144`, `H=2816` it splits a step into 64 chunks at any
+sequence length. Halo resolves the constant from its own logits budget instead — `fused_logit_chunk_rows` in
+`halo/kernels/logprobs.py`, the bytes the chunked fallback already holds, as rows of one plane in the input's dtype — so
+the head is read once up to 2048 tokens and in the widest chunk under 1 GiB of transient logits past that.
+`resolve_chunk_mem_const` in the fused-loss module inverts Liger's sizing to find that constant; the loss and its input
+gradient are per-row and do not move with the chunk count.
+
 ### Fused loss under a multimodal wrapper
 
 A checkpoint whose `model_type` is a multimodal wrapper loads as its `*ForConditionalGeneration` class, whose own

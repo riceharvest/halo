@@ -19,6 +19,12 @@ def logit_chunk_rows(vocab_size: int) -> int:
     return max(1, LOGIT_CHUNK_ELEMENTS // max(vocab_size, 1))
 
 
+def fused_logit_chunk_rows(vocab_size: int) -> int:
+    """Rows one chunk of a fused head loss may hold. That path holds one plane in the input dtype where the chunked one
+    holds two in fp32, so the same bytes in flight is four times the rows."""
+    return 4 * logit_chunk_rows(vocab_size)
+
+
 def at_least_fp32(logits: torch.Tensor) -> torch.Tensor:
     return logits.to(torch.promote_types(logits.dtype, torch.float32))
 

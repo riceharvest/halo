@@ -7,7 +7,13 @@ import torch
 from trl.trainer.utils import selective_log_softmax
 
 import halo.kernels.logprobs as logprob_kernels
-from halo.kernels.logprobs import logit_chunk_rows, next_token_logprobs, selective_logprobs, token_logprobs
+from halo.kernels.logprobs import (
+    fused_logit_chunk_rows,
+    logit_chunk_rows,
+    next_token_logprobs,
+    selective_logprobs,
+    token_logprobs,
+)
 from tests.common.numerics import autograd_nodes
 
 VOCAB = 37
@@ -89,6 +95,15 @@ def test_chunk_budget_is_vocab_aware():
         )
     # It must not round down to a zero-row (infinite-loop) chunk.
     assert logit_chunk_rows(logprob_kernels.LOGIT_CHUNK_ELEMENTS * 2) == 1
+
+
+def test_the_fused_budget_holds_the_same_bytes_at_four_times_the_rows():
+    """A fused chunk holds one plane in the input dtype where the chunked path holds two in fp32, so a wide head is read
+    once per chunk instead of once per ``cdiv(V, H)`` chunks without spending more memory than the fallback holds."""
+    for vocab in (32_000, 128_256, 202_048, 262_144):
+        rows, fused_rows = logit_chunk_rows(vocab), fused_logit_chunk_rows(vocab)
+        assert fused_rows == 4 * rows
+        assert fused_rows * vocab * 2 == 2 * rows * vocab * 4, f"vocab {vocab}: the two budgets hold different bytes"
 
 
 def _unchunked_token_logprobs(logits, labels):

@@ -15,7 +15,13 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    chunked_token_sum,
+    cross_entropy_sum,
+    fused_logit_chunk_rows,
+    logit_chunk_rows,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -120,6 +126,29 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def liger_chunk_rows(rows: int, hidden_size: int, vocab_size: int, chunk_mem_const: int) -> int:
+    """The tokens one fused-linear chunk holds, mirrored from ``fused_linear_cross_entropy.forward``:
+    ``inc_factor = cdiv(V, chunk_mem_const * H)``, ``chunk_size = next_pow2(cdiv(BT, inc_factor))``, capped at ``BT``."""
+    inc_factor = -(-vocab_size // (chunk_mem_const * hidden_size))
+    return min(1 << (-(-rows // inc_factor) - 1).bit_length(), rows)
+
+
+def resolve_chunk_mem_const(rows: int, hidden_size: int, vocab_size: int) -> int:
+    """The largest Liger ``chunk_mem_const`` whose chunk holds no more than :func:`fused_logit_chunk_rows` tokens.
+    Liger's default of 1 is a memory floor rather than a size: on a wide head it splits one step into ``cdiv(V, H)``
+    chunks, each re-reading the whole weight and its fp32 gradient. The chunk grows with the constant, so the largest
+    fitting one is a binary search over ``[1, cdiv(V, H)]``; below the floor the search keeps 1, Liger's own chunk."""
+    budget = fused_logit_chunk_rows(vocab_size)
+    low, high = 1, -(-vocab_size // hidden_size)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if liger_chunk_rows(rows, hidden_size, vocab_size, middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -138,14 +167,16 @@ def _fused_causal_lm_loss(
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     weight, _ = transform.kept_rows(model.lm_head.weight, None)
+    # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+    hidden_size, vocab_size = weight.shape[-1], weight.shape[0]
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=weight,
         labels=labels,
         shift_labels=shift_labels,
         final_logit_softcapping=transform.softcap,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=weight.shape[-1],
+        hidden_size=hidden_size,
+        chunk_mem_const=resolve_chunk_mem_const(fused_hidden_states.numel() // hidden_size, hidden_size, vocab_size),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
@@ -260,6 +291,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=resolve_chunk_mem_const(fused_hidden.shape[0], weight.shape[-1], weight.shape[0]),
     )
     return result.loss, result.predicted_tokens
 

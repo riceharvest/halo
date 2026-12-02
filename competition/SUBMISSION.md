@@ -15,10 +15,10 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Five optimisations for `google/gemma-4-26B-A4B-it`, to be measured against `3a2f14ed` on the reference
+Six optimisations for `google/gemma-4-26B-A4B-it`, to be measured against `3a2f14ed` on the reference
 row `gemma4-26b-a4b-sft-ep2`: 2x B300, one node, EP2, ultrachat, gradient checkpointing off in the row's
-config. The first, second, fourth and fifth are on by default, so the row shows them; the third is opt-in
-and needs a measurement of its own.
+config. The first, second, fourth, fifth and sixth are on by default, so the row shows them; the third is
+opt-in and needs a measurement of its own.
 
 1. Fused softcap cross-entropy for the multimodal wrapper. `halo/model_loading/liger/family_specs.py`
    gives `gemma4_text` `causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")`,
@@ -46,6 +46,15 @@ and needs a measurement of its own.
    by four.
 5. A `grouped_mm` saved-tensor guard. `halo/kernels/grouped_mm.py` saves an operand only when the other
    one needs a gradient, so a frozen side retains nothing.
+6. A chunk budget for the fused loss. `halo/kernels/logprobs.py` adds `fused_logit_chunk_rows`, the bytes
+   the chunked fallback already holds as rows of one plane in the input's dtype, and
+   `halo/model_loading/liger/cross_entropy.py` resolves from it the `chunk_mem_const` both fused call sites
+   pass to Liger. Liger's default constant is a memory floor rather than a size: at this head's
+   `V=262,144` and `H=2,816` it splits every step into 64 chunks, each re-reading the whole `lm_head`
+   weight and its fp32 weight gradient, at any sequence length. The budget makes it 1 chunk at 1k and 2k,
+   then 2, 4, 8 and 16 at 4k, 8k, 16k and 32k, with the transient logits held at 1 GiB. Both are arithmetic
+   on the head's shape and Liger's own formula; neither is a measurement, and the loss is unchanged apart
+   from the number of fp32 accumulation steps.
 
 ## Result
 
