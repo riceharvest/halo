@@ -31,14 +31,24 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "SM100 MoE route-sort 256-slot tiles, grouped_mm saved-tensor guard, and per-layer greedy adaptive GC for gpt-oss-20b"
+title: "gpt-oss-20b: zero-copy double-buffered weight sync, SM100 256-slot MoE route sort, grouped_mm saved-tensor guard and adaptive checkpointing"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
-  Optimizes gpt-oss-20b EP=2 SFT (gpt-oss-20b-sft-ep2) with bit-exact, parity-safe improvements:
-  (1) 256-slot tiles in halo/kernels/moe_route_sort.py to fill all SM100 SMs and cut bitonic sort register pressure by 4x;
-  (2) saved-tensor guards in halo/kernels/grouped_mm.py so mat_a/mat_b are only retained when their counterpart needs gradients;
-  (3) per-layer greedy adaptive gradient checkpointing (gradient_checkpointing_plan: adaptive) in halo/models/gradient_checkpointing_plan.py and halo/callbacks/gradient_checkpointing_plan.py.
+  Two bit-exact bodies of work for gpt-oss-20b on one node, neither changing what the trainer learns. Weight sync
+  (halo/weight_sync/, halo/trainers/grpo/rollout/weight_push.py), which the gpt-oss-20b-weight-sync-ep2 row measures
+  in seconds per push: a tensor the EP/FSDP2 push already owns (a collective gather's fresh destination, a
+  materialized DTensor, a folded LoRA bank) now goes out with owned=True, so the client stops snapshotting it and one
+  redundant full-model HBM copy per push is gone (about 42 GB of bf16 weights for gpt-oss-20b, split over the two EP
+  ranks); chunk staging packs into a reusable double-buffered arena on a dedicated pack stream, so chunk k packs while
+  chunk k-1 broadcasts; the packed wire alternates its NCCL streams from chunk to chunk and waits on that stream's own
+  event instead of syncing an idle one; the intermediate snapshot sync between chunks is skipped while an update is
+  open; and wait_for_calls wakes on a condition variable instead of polling. SFT step time, which the
+  gpt-oss-20b-sft-ep2 row measures in tokens/s/GPU: 256-slot tiles in halo/kernels/moe_route_sort.py cut the bitonic
+  sort's register pressure 4x and keep every SM100 SM fed, and halo/kernels/grouped_mm.py saves mat_a or mat_b only
+  when the other operand's gradient needs it, freeing expert-MLP activation memory at the batch:max points of the
+  sweep. halo/models/gradient_checkpointing_plan.py and its callback gain a per-layer greedy adaptive plan that
+  un-checkpoints the cheapest measured layer calls instead of every k-th layer.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +68,7 @@ base_commit: "3a2f14edf675a35eb8330a781918df6909521524"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 1024x1"  # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep2.yaml"
   gpus: 2           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -72,13 +82,16 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
+  metric: "tokens per second per GPU"  # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "tokens/s/GPU"
   baseline: null    # headline number WITHOUT your change (base commit, or the base model)
   value: null       # the same WITH it
   repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  seed: 42
+  conditions: "reference row gpt-oss-20b-sft-ep2: gpt-oss-20b full SFT, expert_parallel_size 2 on 2 GPUs, UltraChat
+    packed causal rows, batch 1 and batch: max at each of 1k, 2k, 4k, 8k, 16k, 32k, seed 42 from the row's config,
+    25 steps, throughput over steps 6 to the end. NOT MEASURED YET on a Hopper or Blackwell node: baseline, value,
+    repeats and points are empty on purpose and no number is claimed here."  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -96,9 +109,11 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The row trains the UltraChat rows of the recipe it derives from, pinned at revision 8049631; FineWeb's
+    raw text cannot stand in for them, because the row's config renders whole conversations into packed causal
+    sequences of exactly max_length, which is what the step time is measured on."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -160,9 +175,25 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents:             # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Mistral Vibe", model: "deepseek-v4-1-flash-1017"}
+notes: >-
+  One submission is judged in one category, so this manifest hands in sft-step-time and keeps the weight-sync work
+  described above rather than measured in `result`. That work has its own reference row, gpt-oss-20b-weight-sync-ep2
+  (category weight-sync, config scripts/benchmarks/reference/configs/gpt-oss-20b-online-grpo-ep2.yaml, 3 GPUs: the
+  vLLM server on GPU 0 and the trainer on 1 and 2), and it is checked by that row's own checks (workload, reward,
+  logprob_gap, generation_length) rather than by the SFT row's batch digests. Both bodies of work sit in the same two
+  commits on this branch. The CPU tests that cover them are tests/cpu/weight_sync/test_packed_pipeline.py and
+  tests/cpu/parallelism/test_gptoss_etp_grouped_mm.py; bit-identical serving after an unchanged push is
+  tests/gpu/trainers/grpo/test_weight_push_exact.py.
+limitations: >-
+  The judged row runs the row's own config, which pins gradient_checkpointing: false, so the adaptive plan is refused
+  there and does not move that row; it pays off in recipes that enable checkpointing on packed rows. Double buffering
+  holds up to two 1 GiB pack arenas per rank instead of one transient chunk buffer, so a rank that is already at its
+  memory ceiling gains nothing from it. The weight-sync changes only shorten the push of a GRPO online run; SFT does
+  not push weights. Nothing has been measured on a Hopper or Blackwell node yet, so `run.hardware`, `run.minutes`,
+  every number in `result` and every point are left empty rather than estimated, and the batch: max points are
+  unknown until the batch probe runs on that node.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
