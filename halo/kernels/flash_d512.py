@@ -523,7 +523,8 @@ def warm_wide_head_causal_kernels(
     for masked in (False, True):
         _compiled_variants.add(_variant_key(dtype, device, head_dim, heads // kv_heads, config, masked=masked))
         query, key, value = (
-            torch.zeros(shape, dtype=dtype, device=device, requires_grad=True) for shape in (shapes[0], *shapes)
+            torch.zeros(shape, dtype=dtype, device=device, requires_grad=True)
+            for shape in (shapes[0], shapes[1], shapes[1])
         )
         wide_head_causal_attention(query, key, value, mask if masked else None, head_dim**-0.5).sum().backward()
     torch.cuda.synchronize(device)
