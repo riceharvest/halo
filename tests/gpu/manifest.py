@@ -1791,6 +1791,13 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "2gpu", "qwen3"),
         timeout=900,
     ),
+    "trainers/grpo/test_fold_block_sparse_parity.py": TestSpec(
+        # Flex mask construction compiles once per shape before the parity checks; 900s covers the flex
+        # kernel compiles in fp32 and bf16 on a small card.
+        nproc=1,
+        markers=("gpu", "core", "1gpu"),
+        timeout=900,
+    ),
     "trainers/grpo/test_offline_grpo_cp_resume.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "cp", "ep", "moe", "qwen3", *_family_markers(_ULYSSES_MOE_FAMILIES)),

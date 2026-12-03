@@ -83,8 +83,9 @@ class OfflineGRPOConfig(
         metadata={
             "help": "Score a group's G completions against one forward of its prompt instead of G forwards that "
             "each carry the prompt again: one packed row per group, under a block mask that lets completion i read "
-            "the prompt and its own tokens only. Exact when the backend reads a materialized mask (eager, sdpa, "
-            "flex) and the rows of a group stored the same prompt; refused on a flash backend, with context or "
+            "the prompt and its own tokens only. Exact when the backend reads a materialized mask (eager, sdpa) "
+            "or the same pattern as a block-sparse BlockMask (flex, taken automatically on CUDA) and the rows of "
+            "a group stored the same prompt; refused on a flash backend, with context or "
             "pipeline parallelism, and with use_chunked_grpo_logprobs."
         },
     )

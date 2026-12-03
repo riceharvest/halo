@@ -17,7 +17,10 @@ from trl.trainer.utils import selective_log_softmax
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_token_objective
 from halo.trainers.grpo.offline.group_prefix_fold import (
     MASK_READING_ATTENTION,
+    _block_mask,
+    _block_sparse_cache,
     fold_and_score,
+    fold_block_mask,
     fold_groups,
     mask_reading_attention,
     pack_folds,
@@ -310,6 +313,74 @@ def test_pack_folds_refuses_groups_of_two_shapes():
     )
     with pytest.raises(ValueError, match="groups of one shape"):
         pack_folds(folds)
+
+
+# ---------------------------------------------------------------------------
+# 5. The block-sparse mask is the dense mask, and its refusals hold
+# ---------------------------------------------------------------------------
+
+
+def _packed_one_shape() -> tuple:
+    """One ``PackedFold`` of equal-sized groups, the shape the sparse mask is built from."""
+    batch = _batch(group_sizes=(2, 2))
+    folds = fold_groups(
+        batch["prompt_input_ids"],
+        batch["prompt_attention_mask"],
+        batch["completion_input_ids"],
+        batch["completion_attention_mask"],
+        batch["group_id"],
+    )
+    return pack_folds(folds), batch
+
+
+def test_pack_folds_marks_each_position_with_its_completion_slice():
+    packed, _ = _packed_one_shape()
+
+    assert packed.completion_ids.shape == packed.input_ids.shape
+    assert (packed.completion_ids[0, :PROMPT] == -1).all()
+    assert (packed.completion_ids[0, PROMPT : PROMPT + COMPLETION] == 0).all()
+    assert (packed.completion_ids[0, PROMPT + COMPLETION :] == 1).all()
+
+
+def test_the_block_sparse_mask_matches_the_dense_mask_on_every_allowed_key():
+    """The converted mask is the pattern the parity tests prove: prompt causal, each completion on the prompt
+    and causally inside its own slice, nothing across completions or packed rows."""
+    pytest.importorskip("torch.nn.attention.flex_attention")
+    packed, _ = _packed_one_shape()
+    mask = fold_block_mask(packed)
+
+    length = PROMPT + 2 * COMPLETION
+    expected = _block_mask(PROMPT, 2, COMPLETION, device=torch.device("cpu")).to(torch.bool)[0, 0]
+
+    got = torch.zeros(length, length, dtype=torch.bool)
+    for query in range(length):
+        for key in range(length):
+            allowed = mask.mask_mod(torch.tensor(0), torch.tensor(0), torch.tensor(query), torch.tensor(key))
+            got[query, key] = bool(allowed)
+    assert torch.equal(got, expected)
+
+
+def test_the_block_sparse_mask_is_built_once_per_shape():
+    pytest.importorskip("torch.nn.attention.flex_attention")
+    packed, _ = _packed_one_shape()
+    _block_sparse_cache.clear()
+
+    first = fold_block_mask(packed)
+    assert len(_block_sparse_cache) == 1
+    assert fold_block_mask(packed) is first
+
+
+def test_the_block_sparse_path_is_refused_off_flex():
+    batch = _batch()
+    with pytest.raises(ValueError, match="flex_attention"):
+        fold_and_score(model=_model(), batch=batch, attn_impl="sdpa", use_block_sparse=True)
+
+
+def test_the_block_sparse_path_is_refused_on_cpu():
+    pytest.importorskip("torch.nn.attention.flex_attention")
+    batch = _batch()
+    with pytest.raises(ValueError, match="CPU"):
+        fold_and_score(model=_model(), batch=batch, attn_impl="flex_attention", use_block_sparse=True)
 
 
 if __name__ == "__main__":

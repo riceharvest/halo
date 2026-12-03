@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_token_objective  # noqa: E402
-from halo.trainers.grpo.offline.shared_prefix import fold_and_score  # noqa: E402
+from halo.trainers.grpo.offline.group_prefix_fold import fold_and_score  # noqa: E402
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
@@ -49,6 +49,7 @@ def build_model(args: argparse.Namespace, dtype: torch.dtype) -> LlamaForCausalL
         num_attention_heads=args.heads,
         num_key_value_heads=args.kv_heads,
         max_position_embeddings=max(args.prompt + args.completion * args.group + 8, 4096),
+        attn_implementation=args.attn,
     )
     model = LlamaForCausalLM(config).to(dtype=dtype, device=args.device)
     model.train()
@@ -108,11 +109,11 @@ def timed(compute, repeats: int, device: str) -> tuple[float, torch.Tensor]:
     return statistics.median(samples), result
 
 
-def measure_arm(arm: str, model, batch, args) -> dict:
+def measure_arm(arm: str, model, batch, args, attn: str) -> dict:
     """Forward-only and forward+backward timings for one arm, with the loss it produced."""
 
     def forward():
-        return grpo_loss(score(arm, model, batch), batch)
+        return grpo_loss(score(arm, model, batch, attn), batch)
 
     model.zero_grad(set_to_none=True)
     if args.device.startswith("cuda"):
@@ -120,7 +121,7 @@ def measure_arm(arm: str, model, batch, args) -> dict:
     forward_ms, loss = timed(forward, args.repeats, args.device)
 
     def step():
-        value = grpo_loss(score(arm, model, batch), batch)
+        value = grpo_loss(score(arm, model, batch, attn), batch)
         value.backward()
         return value
 
@@ -130,10 +131,13 @@ def measure_arm(arm: str, model, batch, args) -> dict:
     return {"arm": arm, "forward_ms": forward_ms, "step_ms": step_ms, "loss": float(loss.detach()), "peak_mib": peak}
 
 
-def score(arm: str, model, batch) -> torch.Tensor:
+def score(arm: str, model, batch, attn: str) -> torch.Tensor:
     """The completion log-probs one arm produces: folded groups share the prompt forward, the default repeats it."""
     if arm == "folded":
-        logps, _ = fold_and_score(model, batch, attn_impl="sdpa")
+        logps, _ = fold_and_score(model, batch, attn_impl=attn)
+        return logps
+    if arm == "flex-folded":
+        logps, _ = fold_and_score(model, batch, attn_impl="flex_attention", use_block_sparse=True)
         return logps
     return unfolded_logps(model, batch)
 
@@ -143,8 +147,11 @@ def parity(args, dtype: torch.dtype) -> dict:
     model = build_model(args, dtype)
     batch = make_group(args, args.device)
     supervised = batch["completion_attention_mask"].bool()
+    flex = args.attn == "flex_attention"
+    impl = "flex_attention" if flex else "sdpa"
+    sparse_kwargs = {"use_block_sparse": True} if flex else {}
 
-    folded, report = fold_and_score(model, batch, attn_impl="sdpa")
+    folded, report = fold_and_score(model, batch, attn_impl=impl, **sparse_kwargs)
     folded_loss = grpo_loss(folded, batch)
     model.zero_grad(set_to_none=True)
     folded_loss.backward()
@@ -174,12 +181,18 @@ def main(args: argparse.Namespace) -> int:
     device_name = torch.cuda.get_device_name(0) if args.device.startswith("cuda") else "cpu"
     print(f"{device_name} · G={args.group} P={args.prompt} C={args.completion} {args.dtype}")  # noqa: T201
 
+    if args.attn == "flex_attention":
+        arms = ("unfolded", "flex-folded")
+        attn = "flex_attention"
+    else:
+        arms = ("unfolded", "folded")
+        attn = "sdpa"
     readings = []
-    for arm in ("unfolded", "folded"):
+    for arm in arms:
         torch.manual_seed(0)
         model = build_model(args, dtype)
         batch = make_group(args, args.device)
-        readings.append(measure_arm(arm, model, batch, args))
+        readings.append(measure_arm(arm, model, batch, args, attn))
         del model
         if args.device.startswith("cuda"):
             torch.cuda.empty_cache()
@@ -194,6 +207,7 @@ def main(args: argparse.Namespace) -> int:
         "group": args.group,
         "layers": args.layers,
         "hidden": args.hidden,
+        "attn": args.attn,
         "arm": {
             reading["arm"]: {k: reading[k] for k in ("forward_ms", "step_ms", "loss", "peak_mib")}
             for reading in readings
@@ -205,9 +219,9 @@ def main(args: argparse.Namespace) -> int:
         "repeats": args.repeats,
     }
     print(  # noqa: T201
-        f"unfolded forward {unfolded['forward_ms']:.2f} ms · folded {folded['forward_ms']:.2f} ms "
+        f"unfolded forward {unfolded['forward_ms']:.2f} ms · {folded['arm']} {folded['forward_ms']:.2f} ms "
         f"({summary['forward_speedup']:.3f}x)\n"
-        f"unfolded step    {unfolded['step_ms']:.2f} ms · folded {folded['step_ms']:.2f} ms "
+        f"unfolded step    {unfolded['step_ms']:.2f} ms · {folded['arm']} {folded['step_ms']:.2f} ms "
         f"({summary['step_speedup']:.3f}x)\n"
         f"peak MiB         {unfolded['peak_mib']:.0f} · {folded['peak_mib']:.0f}\n"
         f"parity           logp {report['logp_max_abs_diff']:.3e} · loss {report['loss_abs_diff']:.3e} · "
@@ -230,6 +244,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kv-heads", type=int, default=4)
     parser.add_argument("--vocab", type=int, default=32000)
     parser.add_argument("--dtype", choices=sorted(DTYPES), default="bf16")
+    parser.add_argument("--attn", choices=("sdpa", "flex_attention"), default="sdpa")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--json-out", type=Path, default=None)

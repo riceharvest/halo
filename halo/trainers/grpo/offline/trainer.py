@@ -442,10 +442,15 @@ class OfflineGRPOTrainer(
         """Per-token log-probs of the completion tokens, ``[B, C]`` either way: folded groups share one prompt
         forward, the default forwards each row with its own copy of the prompt."""
         if self.shared_prompt_folding:
+            attn_impl = effective_attn_implementation(getattr(model, "config", None))
             logps, _ = fold_and_score(
                 model,
                 inputs,
-                attn_impl=effective_attn_implementation(getattr(model, "config", None)),
+                attn_impl=attn_impl,
+                # The sparse mask is the same pattern without the dense grid, so flex takes it wherever the
+                # backend runs on CUDA; on CPU there is no fast path to recover and the dense parity tests pin
+                # the numbers down, so the fold stays dense there.
+                use_block_sparse=attn_impl == "flex_attention" and inputs["prompt_input_ids"].device.type == "cuda",
             )
             return logps
         return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)

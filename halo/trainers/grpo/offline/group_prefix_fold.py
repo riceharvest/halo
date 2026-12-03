@@ -1,25 +1,8 @@
-"""Shared-prompt prefix folding for offline GRPO: score a group's G completions against one forward of its prompt.
+"""Shared-prompt prefix folding for offline GRPO: one packed row per group instead of one row per completion.
 
-A stored group is one prompt and ``G`` completions, and :mod:`halo.trainers.grpo.offline.group_rows` turns it into
-``G`` rows that each carry that prompt again. The step therefore forwards the same ``P`` prompt tokens ``G`` times
-while the loss reads only the completion tokens: ``G x (P + C)`` scored positions where ``P + G x C`` would do, so
-the prompt share is forwarded ``G`` times over.
-
-Folding scores the group from one packed row: the prompt once, then its completions beside it, under an attention
-mask that lets completion ``i`` read the prompt and its own tokens and nothing of completion ``j``. Every position
-the loss reads computes exactly what the per-row path computes, so no term of the objective changes — the row batch
-is only shaped differently.
-
-Three things make the equality exact rather than approximate, and each is a refusal when it does not hold:
-
-* **The prompt is one token sequence.** Rows whose prompts differ cannot be folded; :func:`fold_groups` raises
-  rather than picking one of them.
-* **Positions are the row's absolute ones.** The prompt sits at ``0..P-1`` and every completion at ``P..P+C-1``,
-  which is where the per-row path puts them. RoPE is relative, so restarting a completion at 0 would change every
-  attention weight it computes (measured: ``3.5e-4`` on the logits, against ``8.9e-8`` for absolute positions).
-* **The backend reads a materialized mask.** Eager, SDPA and flex attention honour the block mask. A flash kernel
-  derives documents from ``position_ids`` and would let one completion read the next, so
-  :func:`mask_reading_attention` refuses those instead of falling back silently.
+The fold is exact, never approximate: same prompt in every row of a group, absolute positions throughout, and a
+backend that honours the block mask (dense for eager/SDPA, block-sparse for flex). Anything else is a refusal —
+see :func:`fold_groups`, :func:`pack_folds`, :func:`folded_completion_logps` and :func:`refuse_unreadable_mask`.
 """
 
 from __future__ import annotations
@@ -30,9 +13,16 @@ from typing import Any, NamedTuple
 import torch
 from trl.trainer.utils import selective_log_softmax
 
+try:
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+except ImportError:  # CPU-only torch builds without the flex kernel
+    BlockMask = None  # type: ignore[assignment, misc]
+    create_block_mask = None  # type: ignore[assignment, misc]
+
 from halo.models.attention.selection import is_flash_attn_implementation
 
-#: Attention implementations that consume a materialized mask, so a packed row's block mask is honoured.
+#: Attention implementations that consume a materialized mask, so a packed row's block mask is honoured. Flex
+#: attention instead takes the same pattern as a block-sparse ``BlockMask``; see :func:`fold_block_mask`.
 MASK_READING_ATTENTION: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
 
 #: Masks the shape every step reuses: a run forwards the same (P, G, C) every micro-batch, so building the block
@@ -61,6 +51,9 @@ class PackedFold(NamedTuple):
     rows: list[tuple[int, ...]]  # the batch rows of each packed group, aligned with dim 0
     prompt_length: int  # P
     completion_width: int  # C
+    #: Per packed row, which group it holds and which completion slice each position belongs to: prompt
+    #: positions carry ``-1``, completion ``i`` carries ``i``. :func:`fold_block_mask` reads these.
+    completion_ids: torch.Tensor  # [N, L] long
 
 
 @dataclass(frozen=True)
@@ -202,6 +195,71 @@ def _block_mask(prompt_length: int, completions: int, width: int, *, device: tor
     return mask
 
 
+def _completion_ids(prompt_length: int, completions: int, width: int, *, device: torch.device) -> torch.Tensor:
+    """``[P + G * C]`` long: ``-1`` on prompt positions, the owning completion index past them."""
+    ids = torch.full((prompt_length + completions * width,), -1, dtype=torch.long, device=device)
+    for index in range(completions):
+        ids[prompt_length + index * width : prompt_length + (index + 1) * width] = index
+    return ids
+
+
+#: Block-sparse masks the shape every step reuses, keyed ``(N, P, G, C, device)``: construction walks the
+#: whole ``L x L`` grid once, so a cached mask makes every later forward of that shape free. Bounded like the
+#: dense cache, for the same reason. A cached mask only describes positions, never tokens, so reusing it across
+#: batches of one shape changes nothing the model reads.
+_block_sparse_cache: dict[tuple[int, int, int, int, str], Any] = {}
+_BLOCK_SPARSE_CACHE_LIMIT = 4
+
+
+def fold_block_mask(packed: PackedFold):
+    """The packed row's pattern as a block-sparse mask: no ``L x L`` grid is materialized.
+
+    Prompt tokens attend causally within the prompt; completion ``i`` attends the prompt and causally within its
+    own slice, never into another completion. Rows of a pack are independent groups, so no mask reads across rows
+    either — ``group_id`` is the batch index and ``completion_ids`` marks each position's slice.
+
+    The flex import is module-level but optional: a torch without the kernel leaves ``create_block_mask`` None,
+    and the fold refuses instead of failing at import.
+    """
+    if create_block_mask is None:
+        raise ValueError(
+            "the block-sparse fold needs torch's flex_attention, which this build does not ship; fold dense, "
+            "or run where torch ships the flex kernel."
+        )
+
+    rows = packed.input_ids.size(0)
+    completions = (packed.input_ids.size(1) - packed.prompt_length) // packed.completion_width
+    cache_key = (rows, packed.prompt_length, completions, packed.completion_width, str(packed.input_ids.device))
+    cached = _block_sparse_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    groups = torch.arange(rows, device=packed.input_ids.device)[:, None].expand_as(packed.input_ids)
+    is_prompt = packed.completion_ids == -1
+
+    def mask_mod(batch: torch.Tensor, head: torch.Tensor, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+        same_group = groups[batch, query] == groups[batch, key]
+        causal = key <= query
+        key_is_prompt = is_prompt[batch, key]
+        query_is_prompt = is_prompt[batch, query]
+        same_completion = packed.completion_ids[batch, query] == packed.completion_ids[batch, key]
+        return same_group & causal & (key_is_prompt | (~query_is_prompt & same_completion))
+
+    length = packed.input_ids.size(1)
+    mask = create_block_mask(
+        mask_mod,
+        B=rows,
+        H=None,
+        Q_LEN=length,
+        KV_LEN=length,
+        device=packed.input_ids.device,
+    )
+    if len(_block_sparse_cache) >= _BLOCK_SPARSE_CACHE_LIMIT:
+        _block_sparse_cache.clear()
+    _block_sparse_cache[cache_key] = mask
+    return mask
+
+
 def pack_folds(folds: list[GroupFold]) -> PackedFold:
     """Pack equal-sized groups into one ``[N, L]`` forward, with the prompt once per row and the block mask."""
     if not folds:
@@ -223,6 +281,7 @@ def pack_folds(folds: list[GroupFold]) -> PackedFold:
     positions[:, prompt_length:] = torch.arange(prompt_length, prompt_length + width, device=device).repeat(
         completions
     )
+    completion_ids = _completion_ids(prompt_length, completions, width, device=device).expand(len(folds), length)
     for index, fold in enumerate(folds):
         input_ids[index, :prompt_length] = fold.prompt_ids
         input_ids[index, prompt_length:] = fold.completion_ids.reshape(-1).to(device)
@@ -233,6 +292,7 @@ def pack_folds(folds: list[GroupFold]) -> PackedFold:
         rows=[fold.rows for fold in folds],
         prompt_length=prompt_length,
         completion_width=width,
+        completion_ids=completion_ids,
     )
 
 
@@ -242,6 +302,8 @@ def folded_completion_logps(
     *,
     row_count: int,
     selective: Any = selective_log_softmax,
+    attn_impl: str | None = None,
+    use_block_sparse: bool = False,
     **forward_kwargs: Any,
 ) -> torch.Tensor:
     """The ``[B, C]`` per-token log-probs the per-row path would return, from one forward of each packed group.
@@ -249,13 +311,24 @@ def folded_completion_logps(
     ``model`` is called the way the per-row scorer calls it — ``logits_to_keep`` covering the scored tokens — so a
     flash-shaped model wrapper sees the same argument set it already handles. Padded completion slots are scored
     like any other, exactly as the per-row path scores them; the caller's supervision mask is what drops them.
+
+    ``use_block_sparse`` sends the same pattern as a flex ``BlockMask`` instead of the materialized dense grid:
+    the pattern is what the equality rests on, and a backend whose fast path refuses additive float masks keeps
+    its speed. Anything but ``flex_attention`` refuses the flag — SDPA and eager never had the fast path to lose —
+    so the dense grid stays the default everywhere the mask was already free.
     """
+    if use_block_sparse and attn_impl != "flex_attention":
+        raise ValueError(
+            "the block-sparse fold needs the flex_attention backend: it hands the mask to flex_attention, "
+            f"which this run would route to {attn_impl!r}. Fold under flex_attention, or drop use_block_sparse."
+        )
     width = packed.completion_width
     prompt_length = packed.prompt_length
     region = packed.input_ids.size(1) - prompt_length  # G * C
+    attention_mask = fold_block_mask(packed) if use_block_sparse else packed.attention_mask
     logits = model(
         input_ids=packed.input_ids,
-        attention_mask=packed.attention_mask,
+        attention_mask=attention_mask,
         position_ids=packed.position_ids,
         logits_to_keep=region + 1,
         **forward_kwargs,
@@ -289,12 +362,18 @@ def fold_and_score(
     *,
     attn_impl: str | None,
     selective: Any = selective_log_softmax,
+    use_block_sparse: bool = False,
     **forward_kwargs: Any,
 ) -> tuple[torch.Tensor, FoldReport]:
     """Fold a row batch and score it: the per-token log-probs in row order, plus what the fold saved.
 
     ``batch`` holds ``prompt_input_ids``/``prompt_attention_mask`` and
     ``completion_input_ids``/``completion_attention_mask`` as the offline collator builds them, plus ``group_id``.
+
+    Under ``flex_attention``, ``use_block_sparse`` carries the block mask as a sparse ``BlockMask`` instead of a
+    materialized dense grid — the equality this module proves holds under both, while the short-prompt fast path
+    survives only the sparse one. The flag is refused on any other backend, and on CPU, where no SDPA fast path
+    is at stake and the compiled mask construction would only slow the tests that pin the numbers down.
     """
     refuse_unreadable_mask(attn_impl)
     folds = fold_groups(
@@ -306,6 +385,17 @@ def fold_and_score(
     )
     row_count = batch["prompt_input_ids"].size(0)
     width = batch["completion_input_ids"].size(1)
+    if use_block_sparse:
+        if attn_impl != "flex_attention":
+            raise ValueError(
+                "the block-sparse fold needs the flex_attention backend: it hands the mask to flex_attention, "
+                f"which this run would route to {attn_impl!r}. Fold under flex_attention, or drop use_block_sparse."
+            )
+        if batch["prompt_input_ids"].device.type == "cpu":
+            raise ValueError(
+                "the block-sparse fold refuses CPU: mask construction compiles under torch._dynamo, which the "
+                "CPU parity tests never needed and only slows down. Fold dense on CPU, sparse on CUDA."
+            )
     by_shape: dict[tuple[int, int, int], list[GroupFold]] = {}
     for fold in folds:
         completions, fold_width = fold.completion_ids.shape
@@ -319,7 +409,13 @@ def fold_and_score(
         logps = (
             logps
             + folded_completion_logps(
-                model, packed, row_count=row_count, selective=selective, **forward_kwargs
+                model,
+                packed,
+                row_count=row_count,
+                selective=selective,
+                attn_impl=attn_impl,
+                use_block_sparse=use_block_sparse,
+                **forward_kwargs,
             ).float()
         )
 
@@ -340,6 +436,7 @@ __all__ = [
     "MASK_READING_ATTENTION",
     "PackedFold",
     "fold_and_score",
+    "fold_block_mask",
     "fold_groups",
     "folded_completion_logps",
     "mask_reading_attention",
