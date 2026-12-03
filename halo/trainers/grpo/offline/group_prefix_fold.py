@@ -47,7 +47,7 @@ class PackedFold(NamedTuple):
 
     input_ids: torch.Tensor  # [N, L]
     position_ids: torch.Tensor  # [N, L]
-    attention_mask: torch.Tensor  # [N, 1, L, L] bool, True where a position may attend
+    attention_mask: torch.Tensor  # [N, 1, L, L] additive bias: 0 where a position may attend, -inf elsewhere
     rows: list[tuple[int, ...]]  # the batch rows of each packed group, aligned with dim 0
     prompt_length: int  # P
     completion_width: int  # C
@@ -90,27 +90,44 @@ def refuse_unreadable_mask(attn_impl: str | None) -> None:
     )
 
 
-def reject_unsupported_folding(*, attn_impl: str | None, use_chunked_logprobs: bool, cp: bool, pp: bool) -> None:
-    """Refuse the fold on a configuration whose numbers it would not reproduce, each with its own reason."""
-    refuse_unreadable_mask(attn_impl)
+def folding_refusal_reason(*, attn_impl: str | None, use_chunked_logprobs: bool, cp: bool, pp: bool) -> str | None:
+    """Why the fold cannot run here, or ``None`` when every safety condition holds.
+
+    The same checks :func:`reject_unsupported_folding` enforces, as a value the trainer's default-on path logs
+    when it leaves the fold off, instead of raising on a configuration the user never asked to fold.
+    """
+    if not mask_reading_attention(attn_impl):
+        return (
+            "shared-prompt folding needs an attention backend that reads a materialized mask "
+            f"({', '.join(sorted(MASK_READING_ATTENTION))}); this run uses {attn_impl!r}. A flash kernel isolates "
+            "packed documents by position_ids alone, so a folded row would let completion i attend completion j and "
+            "silently change the loss."
+        )
     if cp:
-        raise ValueError(
+        return (
             "shared_prompt_folding and context parallelism do not compose: a CP shard owns token slices of the "
             "joined rows, and the fold repacks those rows, so the shard boundaries no longer describe what each "
-            "rank scores. Turn one of them off."
+            "rank scores."
         )
     if pp:
-        raise ValueError(
+        return (
             "shared_prompt_folding does not run under pipeline parallelism: the last stage's loss reads the padded "
-            "row grid the pipeline's transformer stages were split on, which the fold changes shape. Turn one of "
-            "them off."
+            "row grid the pipeline's transformer stages were split on, which the fold changes shape."
         )
     if use_chunked_logprobs:
-        raise ValueError(
+        return (
             "shared_prompt_folding scores through selective_log_softmax, while use_chunked_grpo_logprobs scores "
             "through the chunked kernel in fp32; the two do not give the same numbers, so folding under the "
-            "chunked sweep would compare a run with itself and disagree. Turn one of them off."
+            "chunked sweep would compare a run with itself and disagree."
         )
+    return None
+
+
+def reject_unsupported_folding(*, attn_impl: str | None, use_chunked_logprobs: bool, cp: bool, pp: bool) -> None:
+    """Refuse the fold on a configuration whose numbers it would not reproduce, each with its own reason."""
+    reason = folding_refusal_reason(attn_impl=attn_impl, use_chunked_logprobs=use_chunked_logprobs, cp=cp, pp=pp)
+    if reason is not None:
+        raise ValueError(reason + " Turn shared_prompt_folding off, or run where the fold is exact.")
 
 
 def fold_groups(
@@ -173,7 +190,12 @@ def fold_groups(
 
 
 def _block_mask(prompt_length: int, completions: int, width: int, *, device: torch.device) -> torch.Tensor:
-    """``[1, 1, L, L]`` bool: the prompt causal, completion ``i`` reading the prompt and its own tokens only."""
+    """``[1, 1, L, L]`` additive bias: ``0`` where a position may attend, ``-inf`` elsewhere.
+
+    The prompt is causal, completion ``i`` reads the prompt and its own tokens only. A ``bool`` allow-mask would
+    read ``True`` as ``1.0`` in an eager ``attn_weights + mask`` kernel, shifting every allowed logit by one; the
+    additive bias is what every backend adds. Built once per shape and cached like the block-sparse masks.
+    """
     key = (prompt_length, completions, width, str(device))
     cached = _mask_cache.get(key)
     if cached is not None:
@@ -188,7 +210,7 @@ def _block_mask(prompt_length: int, completions: int, width: int, *, device: tor
         start = prompt_length + index * width
         allow[start : start + width, :prompt_length] = True
         allow[start : start + width, start : start + width] = within
-    mask = allow[None, None]
+    mask = torch.where(allow, torch.zeros(()), torch.tensor(float("-inf"), device=device))[None, None]
     if len(_mask_cache) >= _MASK_CACHE_LIMIT:
         _mask_cache.clear()
     _mask_cache[key] = mask
@@ -439,6 +461,7 @@ __all__ = [
     "fold_block_mask",
     "fold_groups",
     "folded_completion_logps",
+    "folding_refusal_reason",
     "mask_reading_attention",
     "pack_folds",
     "refuse_unreadable_mask",

@@ -280,6 +280,7 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         _live_min_log_prob=None,
         beta=0.1,
         _precompute_reference=False,
+        shared_prompt_folding=False,
         parallelism_config=ParallelismConfig(),
         ref_model=ref_model,
         accelerator=types.SimpleNamespace(unwrap_model=lambda model: model),
@@ -287,6 +288,9 @@ def _loss_forwards(ref_model) -> tuple[list[dict], _PeftPolicy]:
         _joined_rows=OfflineGRPOTrainer._joined_rows,
     )
     host._reference_policy = types.MethodType(LogprobScoringMixin._reference_policy, host)
+    # The fold scorer is a real method; with ``shared_prompt_folding=False`` it routes straight to the recording
+    # ``_get_per_token_logps`` stub above.
+    host._policy_logps = types.MethodType(OfflineGRPOTrainer._policy_logps, host)
     inputs = {
         "prompt_input_ids": torch.zeros(1, 3, dtype=torch.long),
         "prompt_attention_mask": torch.ones(1, 3, dtype=torch.long),

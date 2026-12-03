@@ -97,6 +97,9 @@ def _stub(*, beta, loss_type, pg, min_log_prob, policy, reference) -> types.Simp
     )
     for name in (
         "_get_per_token_logps",
+        # The loss scores through the router, which reads the fold this stub leaves off: its ``shared_prompt_folding``
+        # is unset, so every batch it hands on goes to ``_get_per_token_logps`` unchanged.
+        "_policy_logps",
         "_compute_loss_inner",
         "_token_objective",
         "_reference_policy",

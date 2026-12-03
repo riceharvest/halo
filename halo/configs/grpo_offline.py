@@ -79,14 +79,15 @@ class OfflineGRPOConfig(
         },
     )
     shared_prompt_folding: bool = field(
-        default=False,
+        default=True,
         metadata={
             "help": "Score a group's G completions against one forward of its prompt instead of G forwards that "
             "each carry the prompt again: one packed row per group, under a block mask that lets completion i read "
-            "the prompt and its own tokens only. Exact when the backend reads a materialized mask (eager, sdpa) "
-            "or the same pattern as a block-sparse BlockMask (flex, taken automatically on CUDA) and the rows of "
-            "a group stored the same prompt; refused on a flash backend, with context or "
-            "pipeline parallelism, and with use_chunked_grpo_logprobs."
+            "the prompt and its own tokens only. On by default, and taken only where it is exact: a backend that "
+            "reads a materialized mask (eager, sdpa) or the same pattern as a block-sparse BlockMask (flex, taken "
+            "automatically on CUDA), without context or pipeline parallelism and without use_chunked_grpo_logprobs. "
+            "Anywhere else the trainer logs why and forwards each row unfolded, and a batch whose rows stored "
+            "different prompts falls back the same way instead of failing the step."
         },
     )
     drop_degenerate_groups: bool = field(

@@ -65,7 +65,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss_normalizer,
     offline_token_objective,
 )
-from halo.trainers.grpo.offline.group_prefix_fold import fold_and_score, reject_unsupported_folding
+from halo.trainers.grpo.offline.group_prefix_fold import fold_and_score, folding_refusal_reason
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
@@ -104,9 +104,12 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
-    # Off by default, and a class attribute rather than only an instance one: a trainer built without ``__init__``
-    # (as the row-level loss tests do) reads the default instead of raising on a missing attribute.
-    shared_prompt_folding: bool = False
+    # On by default, and a class attribute rather than only an instance one: a trainer built without ``__init__``
+    # (as the row-level loss tests do) reads the default path instead of raising on a missing attribute.
+    shared_prompt_folding: bool = True
+    # A batch that reaches ``_policy_logps`` unfolded after the default-on fold declined it warns once, naming the
+    # first batch it happened on, so a run that never folds stays visible without spamming the log every step.
+    _fold_fallback_warned: bool = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {
@@ -176,16 +179,23 @@ class OfflineGRPOTrainer(
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )
-        # Opt-in: reads the model's own backend, so a run that moves a model off flash after detection is refused
-        # on the config it actually trains under.
-        self.shared_prompt_folding = bool(getattr(args, "shared_prompt_folding", False))
+        # Default-on: the fold is taken wherever its safety conditions hold, and anywhere else the trainer logs
+        # why and forwards each row unfolded, which is exactly the previous default. Reads the model's own backend,
+        # so a run that moves a model off flash after detection folds on the config it actually trains under.
+        self.shared_prompt_folding = bool(getattr(args, "shared_prompt_folding", True))
         if self.shared_prompt_folding:
-            reject_unsupported_folding(
+            refusal = folding_refusal_reason(
                 attn_impl=effective_attn_implementation(getattr(model, "config", None)),
                 use_chunked_logprobs=self._use_chunked_grpo_logprobs,
-                cp=parallelism_config.is_cp_mode,
-                pp=parallelism_config.is_pp_mode,
+                cp=parallelism_config is not None and parallelism_config.is_cp_mode,
+                pp=parallelism_config is not None and parallelism_config.is_pp_mode,
             )
+            if refusal is not None:
+                if is_global_main_process():
+                    logger.warning(f"shared_prompt_folding stays off: {refusal}")
+                self.shared_prompt_folding = False
+            elif is_global_main_process():
+                logger.info("shared_prompt_folding is on: each group's completions share one forward of its prompt")
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -440,20 +450,42 @@ class OfflineGRPOTrainer(
 
     def _policy_logps(self, model, inputs, input_ids, attention_mask, logits_to_keep):
         """Per-token log-probs of the completion tokens, ``[B, C]`` either way: folded groups share one prompt
-        forward, the default forwards each row with its own copy of the prompt."""
-        if self.shared_prompt_folding:
+        forward, the fallback forwards each row with its own copy of the prompt."""
+        if getattr(self, "shared_prompt_folding", False) and self._fold_applies(inputs):
             attn_impl = effective_attn_implementation(getattr(model, "config", None))
-            logps, _ = fold_and_score(
-                model,
-                inputs,
-                attn_impl=attn_impl,
-                # The sparse mask is the same pattern without the dense grid, so flex takes it wherever the
-                # backend runs on CUDA; on CPU there is no fast path to recover and the dense parity tests pin
-                # the numbers down, so the fold stays dense there.
-                use_block_sparse=attn_impl == "flex_attention" and inputs["prompt_input_ids"].device.type == "cuda",
-            )
+            try:
+                logps, _ = fold_and_score(
+                    model,
+                    inputs,
+                    attn_impl=attn_impl,
+                    # The sparse mask is the same pattern without the dense grid, so flex takes it wherever the
+                    # backend runs on CUDA; on CPU there is no fast path to recover and the dense parity tests pin
+                    # the numbers down, so the fold stays dense there.
+                    use_block_sparse=attn_impl == "flex_attention"
+                    and inputs["prompt_input_ids"].device.type == "cuda",
+                )
+            except ValueError as exc:
+                self._warn_fold_fallback(f"a batch it cannot fold ({exc}); forwarding it unfolded")
+                return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
             return logps
         return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+
+    def _fold_applies(self, inputs) -> bool:
+        """Whether this batch is worth folding: a group of one forwards the same positions either way, so only a
+        batch holding a shared prompt (some group with more than one completion) takes the fold."""
+        try:
+            return bool(inputs["group_size"].max() > 1)
+        except (KeyError, RuntimeError, ValueError, AttributeError, TypeError):
+            self._warn_fold_fallback("a batch with no readable group_size; forwarding it unfolded")
+            return False
+
+    def _warn_fold_fallback(self, reason: str) -> None:
+        """One line, once, when the default-on fold declines a batch: the numbers are the unfolded ones either way,
+        so the warning names the batch shape, not a failure."""
+        if self._fold_fallback_warned or not is_global_main_process():
+            return
+        self._fold_fallback_warned = True
+        logger.warning(f"shared_prompt_folding fell back for {reason}")
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
@@ -522,13 +554,23 @@ class OfflineGRPOTrainer(
                 metrics.moments(f"{sign}/{key}", totals[index] / counts, signs[sign])
 
     def _score_reference_batch(self, batch) -> list[torch.Tensor]:
-        if self.parallelism_config.is_cp_mode:
+        if self.parallelism_config is not None and self.parallelism_config.is_cp_mode:
             return self._cp_score_reference_batch(batch)
         if self._pp_runner is not None:
             return self._pp_score_reference_batch(batch)
-        logps = self._get_per_token_logps(
-            self.ref_model if self.ref_model is not None else self.model, *self._joined_rows(batch)
-        )
+        # The same scorer training reads, so the KL reference compares the policy against itself and not against a
+        # differently-arithmeticked twin. A sweep stub that only replaces ``_get_per_token_logps`` (as the reference
+        # unit tests do) keeps working: the fold only engages when ``shared_prompt_folding`` is on and the folded
+        # scorer is available.
+        policy_logps = getattr(self, "_policy_logps", None)
+        if getattr(self, "shared_prompt_folding", False) and policy_logps is not None:
+            logps = policy_logps(
+                self.ref_model if self.ref_model is not None else self.model, batch, *self._joined_rows(batch)
+            )
+        else:
+            logps = self._get_per_token_logps(
+                self.ref_model if self.ref_model is not None else self.model, *self._joined_rows(batch)
+            )
         return [
             values[valid.bool()].float().cpu()
             for values, valid in zip(logps, batch["completion_attention_mask"], strict=True)

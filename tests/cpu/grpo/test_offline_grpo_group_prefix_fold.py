@@ -350,7 +350,7 @@ def test_the_block_sparse_mask_matches_the_dense_mask_on_every_allowed_key():
     mask = fold_block_mask(packed)
 
     length = PROMPT + 2 * COMPLETION
-    expected = _block_mask(PROMPT, 2, COMPLETION, device=torch.device("cpu")).to(torch.bool)[0, 0]
+    expected = _block_mask(PROMPT, 2, COMPLETION, device=torch.device("cpu"))[0, 0] == 0
 
     got = torch.zeros(length, length, dtype=torch.bool)
     for query in range(length):
