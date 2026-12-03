@@ -1,0 +1,85 @@
+# ft-gpt-oss Stage 1 — GPT-OSS-20B light LoRA SFT on the execution-verified systems rows.
+#
+# The rows were taught by three teacher models, executed against a self-test the teacher
+# never saw, and kept only when that test passed *and* rejected a stub (380 rows; the receipt
+# is in the dataset card). Stage 2 (`grpo_rlvr_v1.yaml`) resumes `output_dir` below, so the
+# adapter rank/alpha here and there must stay identical: r=16, alpha=32, attention
+# projections only, base frozen.
+#
+# Model pair: `unsloth/gpt-oss-20b-BF16` at the revision Halo's own gpt-oss-20b reference
+# rows pin — the same weights `openai/gpt-oss-20b` ships, with the MXFP4 experts already
+# decoded to bf16, so the loader does not have to. One B200 holds the frozen base and this
+# adapter: 4,096 packed tokens, batch 4 accumulating 4 (16 rows per step), two epochs over
+# 380 rows. `train_on_completions_only` keeps the loss on the answer, not the instruction.
+#
+# gpt-oss ships router_aux_loss_coef: 0.9 in its hub config, which would dominate this loss;
+# 0.001 is the value Halo's gpt-oss recipes and reference rows use.
+#
+# Launch (local or Modal 1x B200; Stage 2 resumes the checkpoint written here):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/sft.py ft_gpt_oss/configs/sft_lora_v1.yaml \
+#     --dataset data/ft_gpt_oss/train.jsonl --report_to=none
+
+# --- Model (the Hub ID and revision Halo's gpt-oss-20b reference rows pin) ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+model_init_kwargs:
+  router_aux_loss_coef: 0.001
+  output_router_logits: true
+chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
+force_chat_template: true
+assistant_message_template: <|start|>assistant<|channel|>final<|message|>
+
+# --- Dataset (messages: system/user/assistant, one verified solution per row) ---
+dataset:
+- data/ft_gpt_oss/train.jsonl
+conversation_field: messages
+test_size: 0.01
+train_on_completions_only: true
+
+# --- LoRA (r=16, alpha=32 on the attention projections; the base stays frozen) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+
+# --- Sequence (short code answers; packed, so padding never enters the loss) ---
+packing: true
+max_length: 4096
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 4
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Optimizer & LR (short warmup: 380 rows is a small fine-tune, not a pretraining run) ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 3
+num_train_epochs: 2.0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+# --- Checkpointing, eval & logging (the adapter Stage 2 resumes lives here) ---
+output_dir: checkpoints/ft-gpt-oss-20b-sft-lora-v1
+save_strategy: steps
+save_steps: 50
+save_total_limit: 2
+save_only_model: true
+eval_strategy: steps
+eval_steps: 50
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false

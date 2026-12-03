@@ -1,0 +1,94 @@
+# ft-gpt-oss Stage 2 — offline GRPO / RLVR over the sandboxed execution reward.
+#
+# Resumes the Stage 1 adapter (`sft_lora_v1.yaml`) and trains it further on
+# prompt/completions/rewards rows built by `ft_gpt_oss/rlvr_reward.py`: G=8 sampled
+# completions per prompt, each scored 1.0 (every hidden check passed), 0.1 (ran and failed
+# its checks) or 0.0 (never ran). Offline GRPO is the route because the reward is computed on
+# CPU by the same sandbox the bench scores with — the GPU trains with no rollout server and no
+# reward model in memory.
+#
+# KL guard: `kl_beta: 0.1` scores the policy against its own adapters-disabled reference
+# (PEFT ADAPTERS_OFF — no second copy of the model). Without it the execution signal can
+# collapse a 20B into degenerate always-pass shapes; with it the adapter has to keep its
+# general behaviour while it learns to pass the checks.
+#
+# Launch (1x B200, after Stage 1; <rows> from `python -m ft_gpt_oss.rlvr_reward --output`):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/grpo/offline.py ft_gpt_oss/configs/grpo_rlvr_v1.yaml \
+#     --dataset data/ft_gpt_oss/grpo_rows.jsonl \
+#     --model_name_or_path checkpoints/ft-gpt-oss-20b-sft-lora-v1 --report_to=none
+#
+# The `--model_name_or_path` override resumes the Stage 1 checkpoint directory: the adapter
+# beside the base weights loads first, then GRPO continues from it.
+
+# --- Model (overridden on the CLI to the Stage 1 checkpoint; base id as fallback) ---
+model_name_or_path: unsloth/gpt-oss-20b-BF16
+model_revision: cc89b3e7fd423253264883a80a4fa5abc619649f
+model_init_kwargs:
+  output_router_logits: true
+chat_template: jinja-templates/gpt-oss/gpt-oss-multiturn.jinja
+force_chat_template: true
+fp32_router: true
+
+# --- LoRA (same targets and rank as Stage 1, so the checkpoint's adapters load) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+
+# --- Dataset (the rlvr_reward row builder writes this file: prompt/completions/rewards) ---
+dataset:
+- data/ft_gpt_oss/grpo_rows.jsonl
+test_size: 0.05
+
+# --- Offline GRPO hyperparameters (G=8 groups, KL-guarded, degenerate groups dropped) ---
+loss_type: dapo
+advantage_method: quantile_norm
+drop_degenerate_groups: true
+kl_beta: 0.1
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+use_chunked_grpo_logprobs: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+data_seed: 42
+
+# --- Sequence lengths (execution prompts are short; a completion holds one code block) ---
+max_prompt_length: 2048
+max_completion_length: 2048
+
+# --- Output ---
+output_dir: checkpoints/ft-gpt-oss-20b-grpo-rlvr-v1
+save_strategy: steps
+save_steps: 50
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
