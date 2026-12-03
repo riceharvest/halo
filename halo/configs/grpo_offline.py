@@ -78,6 +78,16 @@ class OfflineGRPOConfig(
             "training; below 0, refused without min_log_prob. A start near minus the mean CE loss on the SFT data works."
         },
     )
+    shared_prompt_folding: bool = field(
+        default=False,
+        metadata={
+            "help": "Score a group's G completions against one forward of its prompt instead of G forwards that "
+            "each carry the prompt again: one packed row per group, under a block mask that lets completion i read "
+            "the prompt and its own tokens only. Exact when the backend reads a materialized mask (eager, sdpa, "
+            "flex) and the rows of a group stored the same prompt; refused on a flash backend, with context or "
+            "pipeline parallelism, and with use_chunked_grpo_logprobs."
+        },
+    )
     drop_degenerate_groups: bool = field(
         default=False,
         metadata={

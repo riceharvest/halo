@@ -48,6 +48,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import effective_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -77,6 +78,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.offline.shared_prefix import fold_and_score, reject_unsupported_folding
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -171,6 +173,16 @@ class OfflineGRPOTrainer(
         self._use_chunked_grpo_logprobs |= forwards_rows_alone(
             args, parallelism_config, getattr(model, "config", None)
         )
+        # Opt-in: reads the model's own backend, so a run that moves a model off flash after detection is refused
+        # on the config it actually trains under.
+        self.shared_prompt_folding = bool(getattr(args, "shared_prompt_folding", False))
+        if self.shared_prompt_folding:
+            reject_unsupported_folding(
+                attn_impl=effective_attn_implementation(getattr(model, "config", None)),
+                use_chunked_logprobs=self._use_chunked_grpo_logprobs,
+                cp=parallelism_config.is_cp_mode,
+                pp=parallelism_config.is_pp_mode,
+            )
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
@@ -350,7 +362,7 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        logps = self._policy_logps(model, inputs, input_ids, attention_mask, logits_to_keep)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -360,7 +372,7 @@ class OfflineGRPOTrainer(
                     raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
             else:
                 with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
+                    ref_logps = self._policy_logps(reference, inputs, input_ids, attention_mask, logits_to_keep)
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]
@@ -422,6 +434,18 @@ class OfflineGRPOTrainer(
         input_ids = torch.cat([batch["prompt_input_ids"], completion_ids], dim=1)
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
+
+    def _policy_logps(self, model, inputs, input_ids, attention_mask, logits_to_keep):
+        """Per-token log-probs of the completion tokens, ``[B, C]`` either way: folded groups share one prompt
+        forward, the default forwards each row with its own copy of the prompt."""
+        if self.shared_prompt_folding:
+            logps, _ = fold_and_score(
+                model,
+                inputs,
+                attn_impl=effective_attn_implementation(getattr(model, "config", None)),
+            )
+            return logps
+        return self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
