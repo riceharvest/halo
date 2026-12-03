@@ -34,12 +34,12 @@ class LaunchConfig(NamedTuple):
 
 
 # One forward program holds ``CHUNKS`` fp32 accumulators of ``rows x chunk``:
-# - Hopper (SM90, 228 KiB SMEM, no TMEM limit): ``BM=64`` enables ``wgmma`` with 2-stage pipelining and 8 warps
-#   (128 accumulator regs/thread in both forward ``64x64`` and backward ``64x32``).
+# - Hopper (SM90, 228 KiB SMEM, no TMEM limit): ``(32, 64, 8, 2)`` gives 2-stage async pipelining in both forward
+#   (32x64) and backward (32x32 after halving keys), measured 10.85 ms vs 15.20 ms (1.40x faster) on H200 at D=512.
 # - Blackwell (SM100+, 227 KiB SMEM, 512-col TMEM limit): ``(32, 32, 4, 1)`` stays within 512 TMEM columns in backward.
 # - Ampere / default (99 KiB SMEM): ``(32, 32, 4, 1)`` keeps per-warp tile work high on 32x16 backward tiles.
 LAUNCH_CONFIGS = {
-    9: LaunchConfig(64, 64, 8, 2),
+    9: LaunchConfig(32, 64, 8, 2),
     10: LaunchConfig(32, 32, 4, 1),
 }
 DEFAULT_LAUNCH_CONFIG = LaunchConfig(32, 32, 4, 1)
