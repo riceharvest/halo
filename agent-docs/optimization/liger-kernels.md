@@ -208,8 +208,12 @@ which of those applies, and `single_tensor_rope` refuses a module whose leading 
 Gemma 4 is the family that uses it. `tests/cpu/kernels/test_fused_rope.py` runs the kernel through Triton's
 interpreter — the forward against the definition, the adjoint against autograd's derivative and
 `torch.autograd.gradcheck` in fp64 — because `@triton.jit` binds the interpreter when the decorator runs.
-No GPU has run this kernel, so its bf16 numerics and its cost against eager are unmeasured; the interpreter
-raises on bf16 itself, which is why the fp16 path stands in for it there.
+`tests/gpu/kernels/test_fused_single_tensor_rope.py` is the GPU measurement at the Gemma 4 shape
+(`[B, S, H, D] = [2, 512, 8, 64]`, `cos`/`sin` `[B, S, D]`, `unsqueeze_dim=2`): fp32 forward/backward
+relative error under `1e-4` (7.5e-08 / 6.8e-08 measured), bf16 under `5e-2` (4.0e-03 / 5.0e-03
+measured), and one fused launch cheaper than eager's five kernels (fp32 0.044ms vs 0.079ms,
+1.79x; bf16 0.040ms vs 0.053ms, 1.33x on RTX 3060). The interpreter raises on bf16 itself,
+which is why the fp16 path stands in for it in the CPU suite.
 
 ### Routed experts
 
