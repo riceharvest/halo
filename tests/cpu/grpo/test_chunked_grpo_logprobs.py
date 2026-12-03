@@ -655,5 +655,181 @@ def test_the_sweep_reads_the_heads_softcap_off_the_model_config():
     torch.testing.assert_close(got, ref, atol=1e-5, rtol=1e-5)
 
 
+def test_the_entropy_bonus_gradient_matches_the_full_path(monkeypatch):
+    # ``dH/dz = -p · (log p + H)`` per row: a sweep that only detaches the entropy trains nothing through the bonus,
+    # and one that drops the ``log p`` term moves the head the wrong way. Both ride the same tiles as the log-probs.
+    monkeypatch.setattr(head_logprobs, "SEQ_TILE", 5)
+    monkeypatch.setattr(head_logprobs, "VOCAB_TILE", 7)
+    vocab, temperature, softcap = 23, 0.8, 2.0
+    torch.manual_seed(6)
+    hidden0 = torch.randn(B, T, HIDDEN)
+    weight0 = torch.randn(vocab, HIDDEN) * 0.3
+    bias0 = torch.randn(vocab) * 0.2
+    ids = torch.randint(0, vocab, (B, T))
+    upstream = torch.randn(B, T)
+    # A per-token weight on the bonus, as an entropy mask over a denominator gives.
+    bonus = torch.randn(B, T)
+
+    ref_h, ref_w, ref_b = (x.clone().requires_grad_(True) for x in (hidden0, weight0, bias0))
+    ref_logits = _ref_logits(ref_h, ref_w, ref_b, temperature, softcap)
+    ref_logps, ref_entropy = selective_log_softmax(ref_logits, ids), entropy_from_logits(ref_logits)
+    ((ref_logps * upstream).sum() + (ref_entropy * bonus).sum()).backward()
+
+    got_h, got_w, got_b = (x.clone().requires_grad_(True) for x in (hidden0, weight0, bias0))
+    logps, entropy = chunked_head_logprobs(
+        got_h,
+        got_w,
+        ids,
+        got_b,
+        temperature,
+        softcap=softcap,
+        compute_entropy=True,
+        entropy_requires_grad=True,
+    )
+    assert entropy.requires_grad, "the bonus trains through the entropy or trains nothing"
+    ((logps * upstream).sum() + (entropy * bonus).sum()).backward()
+
+    torch.testing.assert_close(logps, ref_logps, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(entropy, ref_entropy, atol=1e-4, rtol=1e-4)
+    for got, ref in ((got_h, ref_h), (got_w, ref_w), (got_b, ref_b)):
+        torch.testing.assert_close(got.grad, ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_an_entropy_nothing_differentiates_costs_the_log_prob_gradient_nothing(monkeypatch):
+    # One compiled graph serves both modes (the detached one rides zeros), so a loss that reads the entropy and one
+    # that ignores it must leave the head's gradient identical, not merely close.
+    monkeypatch.setattr(head_logprobs, "SEQ_TILE", 5)
+    monkeypatch.setattr(head_logprobs, "VOCAB_TILE", 7)
+    vocab, temperature = 23, 0.8
+    torch.manual_seed(9)
+    hidden0 = torch.randn(B, T, HIDDEN)
+    weight0 = torch.randn(vocab, HIDDEN) * 0.3
+    ids = torch.randint(0, vocab, (B, T))
+    upstream = torch.randn(B, T)
+
+    def sweep(compute_entropy, requires_grad):
+        h = hidden0.clone().requires_grad_(True)
+        w = weight0.clone().requires_grad_(True)
+        logps, entropy = chunked_head_logprobs(
+            h,
+            w,
+            ids,
+            None,
+            temperature,
+            compute_entropy=compute_entropy,
+            entropy_requires_grad=requires_grad,
+        )
+        (logps * upstream).sum().backward()
+        return logps, entropy, h.grad, w.grad
+
+    plain = sweep(False, False)
+    unused = sweep(True, True)
+    detached = sweep(True, False)
+
+    for got in (unused, detached):
+        torch.testing.assert_close(got[2], plain[2], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(got[3], plain[3], atol=0.0, rtol=0.0)
+    assert not detached[1].requires_grad
+    assert unused[1].requires_grad
+
+
+def test_an_entropy_asked_for_without_computing_it_is_not_scored(monkeypatch):
+    # ``entropy_requires_grad`` alone does not turn the sweep's second accumulation on: the no-grad passes ask for
+    # neither, and a kernel that scored the entropy anyway would pay for a diagnostic nobody reads.
+    monkeypatch.setattr(head_logprobs, "SEQ_TILE", 5)
+    monkeypatch.setattr(head_logprobs, "VOCAB_TILE", 7)
+    torch.manual_seed(10)
+    hidden0 = torch.randn(B, T, HIDDEN)
+    weight0 = torch.randn(23, HIDDEN)
+    ids = torch.randint(0, 23, (B, T))
+
+    def sweep(**kwargs):
+        h = hidden0.clone().requires_grad_(True)
+        w = weight0.clone().requires_grad_(True)
+        logps, entropy = chunked_head_logprobs(h, w, ids, None, 1.0, **kwargs)
+        logps.sum().backward()
+        return logps, entropy, h.grad, w.grad
+
+    logps, entropy, grad_h, grad_w = sweep(entropy_requires_grad=True)
+    plain = sweep()
+    assert entropy is None, "an entropy nobody computed came back on the graph"
+    torch.testing.assert_close(logps, plain[0], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(grad_h, plain[2], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(grad_w, plain[3], atol=0.0, rtol=0.0)
+
+
+def test_the_entropy_bonus_trains_the_head_through_the_trainer_sweep():
+    # End to end through ``_chunked_logps_impl`` on a real ``nn.Linear`` head: the bonus reaches the head's weight and
+    # the embedding exactly as the full-logits scorer's does. Both harnesses seed their head identically.
+    input_ids, attention_mask, completion_mask, ltk = _ragged_batch()
+    harness = EmbeddingBackboneHarness("sdpa")
+    logps, entropies, _ = harness._chunked_logps_impl(harness.model, input_ids, attention_mask, ltk, 2, True, True)
+    bonus = (entropies * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
+    chunked_grads = torch.autograd.grad(
+        (logps * completion_mask).sum() + bonus, [harness.model.lm_head.weight, harness.embed.weight]
+    )
+
+    reference = EmbeddingBackboneHarness("sdpa")
+    hidden = reference.embed(input_ids)[:, :-1, :][:, -ltk:, :]
+    logits = hidden @ reference.model.lm_head.weight.t()
+    ref_logps = selective_log_softmax(logits, input_ids[:, -ltk:])
+    ref_entropies = entropy_from_logits(logits)
+    ref_bonus = (ref_entropies * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
+    ref_grads = torch.autograd.grad(
+        (ref_logps * completion_mask).sum() + ref_bonus,
+        [reference.model.lm_head.weight, reference.embed.weight],
+    )
+
+    torch.testing.assert_close(entropies, ref_entropies)
+    for got, ref in zip(chunked_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-6)
+    assert torch.count_nonzero(chunked_grads[0]) > 0, "the bonus and the policy term must both reach the head"
+
+
+def test_a_completion_of_no_tokens_keeps_the_bonus_finite():
+    # A row the rollout closed at once has no completion position: TRL's denominator clamps at 1, and the row
+    # contributes zero rather than a NaN through the masked entropy.
+    input_ids, attention_mask, completion_mask, ltk = _ragged_batch()
+    completion_mask = completion_mask.clone()
+    completion_mask[1] = False
+    harness = EmbeddingBackboneHarness("sdpa")
+    logps, entropies, _ = harness._chunked_logps_impl(harness.model, input_ids, attention_mask, ltk, 2, True, True)
+    bonus = (entropies * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
+    loss = (logps * completion_mask).sum() - 0.01 * bonus
+    loss.backward()
+    assert torch.isfinite(loss), "an empty completion row left the bonus undefined"
+    assert torch.isfinite(harness.model.lm_head.weight.grad).all()
+    torch.testing.assert_close(
+        bonus,
+        entropies[0].mean(),
+        msg="the empty row's entropy left the mask: the bonus is row 0's mean alone",
+    )
+
+
+def test_a_long_prompt_adds_no_head_row(monkeypatch):
+    # GRPO scores completion tokens only, so the sweep's rows are the completions: a 40-token prompt costs the head
+    # nothing, while the backbone still attends over it.
+    sweeps = []
+    real_sweep = head_projection.chunked_head_logprobs
+
+    def counting_sweep(hidden, *args, **kwargs):
+        sweeps.append(tuple(hidden.shape))
+        return real_sweep(hidden, *args, **kwargs)
+
+    monkeypatch.setattr(head_projection, "chunked_head_logprobs", counting_sweep)
+    harness = EmbeddingBackboneHarness("flash_attention_4")
+    prompt, completion, ltk = 40, 3, 3
+    input_ids = torch.randint(1, 40, (2, prompt + completion))
+    attention_mask = torch.ones_like(input_ids)
+    harness._chunked_logps_impl(harness.model, input_ids, attention_mask, ltk, 2, False)
+
+    assert [tuple(shape) for shape, mask_free in harness.forward_calls] == [(1, prompt + completion)] * 2, (
+        "the backbone attends over each row's prompt"
+    )
+    assert sweeps == [(2 * completion, harness.model.lm_head.in_features)], (
+        f"the head projected {sweeps}, not the 2 x {completion} completion tokens"
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

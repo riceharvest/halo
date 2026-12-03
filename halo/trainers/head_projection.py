@@ -75,10 +75,12 @@ class HeadProjector:
         targets: torch.Tensor,
         temperature: float,
         compute_entropy: bool = False,
+        entropy_requires_grad: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """``(logps, entropy)`` of ``targets`` (``chunked_head_logprobs``) at rows taken from :meth:`head_inputs`. Each
         adapter's delta goes through the sweep as its low-rank pair and its ``lora_B`` bias joins the base bias, so no
-        ``[V, H]`` sum and no ``[rows, V]`` logits are built."""
+        ``[V, H]`` sum and no ``[rows, V]`` logits are built. ``entropy_requires_grad`` trains through the entropy's
+        gradient (the GRPO entropy-bonus path); ``False`` keeps it a detached diagnostic."""
         scaled, *dropped = inputs
         bias = self.bias
         for adapter in self.adapters:
@@ -94,6 +96,7 @@ class HeadProjector:
             logit_scale=self.transform.logit_scale,
             softcap=self.transform.softcap,
             compute_entropy=compute_entropy,
+            entropy_requires_grad=entropy_requires_grad,
             low_rank=[
                 LowRankDelta(x, adapter.lora_a, adapter.lora_b, adapter.scaling)
                 for adapter, x in zip(self.adapters, dropped, strict=True)

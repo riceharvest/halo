@@ -313,7 +313,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     ):
         """Redirects through the wrapper so its pre-forward hooks fire (FSDP2 unshards root params, ``lm_head``
         included) before the sweep runs on the unwrapped module. An armed completion term's values come back as an
-        output of that forward, so FSDP2 gathers the head again before the backward recomputes them."""
+        output of that forward, so FSDP2 gathers the head again before the backward recomputes them. The entropy
+        trains where TRL's own scorer would train through it: only the loss forward runs grad-enabled (with the
+        entropy bonus on), so the no-grad passes keep their detached diagnostic and skip the entropy's recompute."""
         unwrapped = self.accelerator.unwrap_model(model)
         logps, entropies, term_values = self._chunked_forward_redirection(
             model,
@@ -325,6 +327,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             logits_to_keep,
             batch_size,
             compute_entropy,
+            model.training and getattr(self, "_entropy_bonus_enabled", False),
         )
         if term_values is not None:
             self._armed_completion_term.per_token.append(term_values)
@@ -342,15 +345,30 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         )
 
     def _chunked_logps_impl(
-        self, unwrapped_model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy
+        self,
+        unwrapped_model,
+        input_ids,
+        attention_mask,
+        logits_to_keep,
+        batch_size,
+        compute_entropy,
+        entropy_requires_grad=False,
     ):
         """``(logps, entropies, term_values)``, the last the armed completion term's ``[rows, C]`` values, else
-        ``None``."""
+        ``None``. ``entropy_requires_grad`` trains through the entropy's gradient (the GRPO entropy-bonus path,
+        matching TRL's ``selective_log_softmax_and_entropy``), so the reference and other no-grad passes keep their
+        detached diagnostic."""
         batch_size = batch_size or input_ids.size(0)
         head = self._head_projector(unwrapped_model)
         if self._packs_microbatches and self.model.training:
             logps, entropies = self._packed_logps(
-                unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
+                unwrapped_model,
+                input_ids,
+                attention_mask,
+                logits_to_keep,
+                compute_entropy,
+                head,
+                entropy_requires_grad,
             )
             return logps, entropies, None
         dense = rows_forward_densely(unwrapped_model, batch_size)
@@ -366,7 +384,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             if not dense:
                 hidden = self._backbone_hidden_state(unwrapped_model, ids, mask, logits_to_keep)  # (b, ltk, H)
                 inputs = head.head_inputs(hidden)
-                logps, entropies = head.logprobs(inputs, targets, self.temperature, compute_entropy)
+                logps, entropies = head.logprobs(
+                    inputs, targets, self.temperature, compute_entropy, entropy_requires_grad
+                )
                 all_logps.append(logps)
                 all_entropies.append(entropies)
                 if term is not None:
@@ -379,7 +399,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             )
             row_targets = torch.cat([row_ids[:width] for row_ids, width in zip(targets, widths, strict=True)])
             inputs = head.head_inputs(hidden)
-            logps, entropies = head.logprobs(inputs, row_targets, self.temperature, compute_entropy)
+            logps, entropies = head.logprobs(
+                inputs, row_targets, self.temperature, compute_entropy, entropy_requires_grad
+            )
             all_logps.append(_completion_window(logps.split(widths), logits_to_keep))
             all_entropies.append(
                 _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None
@@ -391,7 +413,16 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
         return logps, entropies, torch.cat(term_values) if term is not None else None
 
-    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
+    def _packed_logps(
+        self,
+        unwrapped_model,
+        input_ids,
+        attention_mask,
+        logits_to_keep,
+        compute_entropy,
+        head,
+        entropy_requires_grad=False,
+    ):
         """All rows handed in as one flattened varlen backbone call (their ``batch_size`` chunking ignored: the caller
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
         if self._armed_completion_term is not None:
@@ -402,7 +433,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        logps, entropies = head.logprobs(head.head_inputs(hidden), targets, self.temperature, compute_entropy)
+        logps, entropies = head.logprobs(
+            head.head_inputs(hidden), targets, self.temperature, compute_entropy, entropy_requires_grad
+        )
         return (
             _completion_window(logps.split(widths), logits_to_keep),
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,

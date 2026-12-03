@@ -107,22 +107,30 @@ def _forward_tile(
     return max_new, sum_exp, sum_exp_z, target_logit
 
 
-def _backward_tile(raw, bias, targets, vocab_start, log_z, grad, inv_t, logit_scale, softcap, grad_dtype):
-    """``grad · (onehot − softmax)`` carried through the temperature, the cap's ``1 − tanh²`` and the logit scale, in
-    the dtype the gradient GEMMs take. The column sum, the bias's gradient, is taken before that cast. With ``m``
-    targets per row it is ``Σ_j grad_j · onehot_j − (Σ_j grad_j) · softmax`` over the unmasked ones, the one-hots
-    scatter-added so no ``[rows, m, width]`` plane exists."""
+def _backward_tile(
+    raw, bias, targets, vocab_start, log_z, grad, grad_entropy, entropy, inv_t, logit_scale, softcap, grad_dtype
+):
+    """The log-prob upstream's ``grad · (onehot − softmax)`` plus the entropy upstream's ``-g_H · p · (log p + H)``
+    per row (``dH/dz = -p · (log p + H)``), both carried through the temperature, the cap's ``1 − tanh²`` and the
+    logit scale, in the dtype the gradient GEMMs take. The column sum, the bias's gradient, is taken before that
+    cast. With ``m`` targets per row the log-prob term is ``Σ_j grad_j · onehot_j − (Σ_j grad_j) · softmax`` over the
+    unmasked ones, the one-hots scatter-added so no ``[rows, m, width]`` plane exists, while the entropy term reads
+    the row's one ``log Z`` and ``H``. ``log p`` is recomputed arithmetically (never ``log(softmax)``), so an
+    underflowed tile contributes exactly zero. ``grad_entropy`` and ``entropy`` ride as row tensors (zeros where the
+    entropy is detached or uncomputed) so one compiled graph serves every mode."""
     logits, tanh = _head_logits(raw, bias, vocab_start, logit_scale, softcap)
-    probs = torch.exp(logits * inv_t - log_z.unsqueeze(-1))
+    scaled = logits * inv_t
+    probs = torch.exp(scaled - log_z.unsqueeze(-1))
+    entropy_term = grad_entropy.unsqueeze(-1) * probs * (scaled - log_z.unsqueeze(-1) + entropy.unsqueeze(-1))
     if targets.dim() == 2:
         column, in_tile = _target_slots(targets, vocab_start, raw.shape[1])
         grad = torch.where(targets >= 0, grad, 0.0)
         picked = torch.zeros_like(probs).scatter_add(1, column, torch.where(in_tile, grad, 0.0))
-        grad_logits = (picked - grad.sum(dim=-1, keepdim=True) * probs) * inv_t
+        grad_logits = (picked - grad.sum(dim=-1, keepdim=True) * probs - entropy_term) * inv_t
     else:
         grad = grad.unsqueeze(-1)
         is_target = _is_target(targets, vocab_start, raw.shape[1])
-        grad_logits = (torch.where(is_target, grad, 0.0) - grad * probs) * inv_t
+        grad_logits = (torch.where(is_target, grad, 0.0) - grad * probs - entropy_term) * inv_t
     if tanh is not None:
         grad_logits = grad_logits * (1.0 - tanh.square())
     if logit_scale is not None:
@@ -231,11 +239,25 @@ def _logprobs_forward(
 
 
 def _logprobs_backward(
-    hidden, weight, targets, bias, log_z, grad_logprobs, temperature, logit_scale, softcap, needs_grad, low_rank
+    hidden,
+    weight,
+    targets,
+    bias,
+    log_z,
+    grad_logprobs,
+    temperature,
+    logit_scale,
+    softcap,
+    needs_grad,
+    low_rank,
+    grad_entropy=None,
+    entropy=None,
 ):
     """``(grad_hidden, grad_weight, grad_bias, per delta (grad_inputs, grad_down, grad_up))``, ``None`` where
     ``needs_grad`` is false, so a frozen head builds no ``[V, H]`` buffer and runs no weight-gradient GEMM. Each logits
-    tile is recomputed from the saved ``log_z`` instead of a stored ``[T, V]`` plane."""
+    tile is recomputed from the saved ``log_z`` instead of a stored ``[T, V]`` plane. ``grad_entropy``/``entropy`` are
+    the row entropy's upstream and value (``None`` where the entropy is detached or uncomputed, read as zeros, so one
+    compiled graph serves every mode)."""
     inv_t = 1.0 / temperature
     bias = _tile_bias(bias)
     n_rows, _ = hidden.shape
@@ -258,12 +280,18 @@ def _logprobs_backward(
         for delta, flags in zip(low_rank, needs_low_rank, strict=True)
     ]
     grad_logprobs = grad_logprobs.to(torch.float32)
+    if grad_entropy is None or entropy is None:
+        grad_entropy = torch.zeros((n_rows,), device=hidden.device, dtype=torch.float32)
+        entropy = torch.zeros((n_rows,), device=hidden.device, dtype=torch.float32)
+    else:
+        grad_entropy = grad_entropy.reshape(n_rows).to(torch.float32)
+        entropy = entropy.reshape(n_rows).to(torch.float32)
 
     for seq_start in range(0, n_rows, SEQ_TILE):
         seq_end = min(seq_start + SEQ_TILE, n_rows)
         hidden_chunk = hidden[seq_start:seq_end]
-        targets_chunk, log_z_chunk, grad_chunk = (
-            _rows(t, seq_start, seq_end) for t in (targets, log_z, grad_logprobs)
+        targets_chunk, log_z_chunk, grad_chunk, grad_entropy_chunk, entropy_chunk = (
+            _rows(t, seq_start, seq_end) for t in (targets, log_z, grad_logprobs, grad_entropy, entropy)
         )
         factors = _low_rank_factors(low_rank, seq_start, seq_end)
         # A delta whose input and A are both frozen needs no gradient through its factor.
@@ -283,6 +311,8 @@ def _logprobs_backward(
                 vocab_start,
                 log_z_chunk,
                 grad_chunk,
+                grad_entropy_chunk,
+                entropy_chunk,
                 inv_t,
                 logit_scale,
                 softcap,
@@ -316,8 +346,10 @@ def _logprobs_backward(
 
 
 class _HeadLogprobFunction(torch.autograd.Function):
-    """Only the log-probs carry gradient; the entropy is a detached diagnostic. Each low-rank delta rides as its
-    ``scaling`` in ``scalings`` and its three tensors, in order, in ``low_rank_tensors``."""
+    """The log-probs and, where asked for, the entropy carry gradient; each low-rank delta rides as its ``scaling`` in
+    ``scalings`` and its three tensors, in order, in ``low_rank_tensors``. The entropy's gradient matches TRL's
+    ``selective_log_softmax_and_entropy`` with ``entropy_requires_grad``: the bonus path when the caller trains
+    through it, a detached diagnostic elsewhere. The entropy is per row, one value shared by its ``m`` targets."""
 
     @staticmethod
     def forward(
@@ -330,6 +362,7 @@ class _HeadLogprobFunction(torch.autograd.Function):
         logit_scale,
         softcap,
         compute_entropy,
+        entropy_requires_grad,
         scalings,
         *low_rank_tensors,
     ):
@@ -340,21 +373,26 @@ class _HeadLogprobFunction(torch.autograd.Function):
             )
         if bias is None:
             bias = hidden.new_empty((0,))
-        ctx.save_for_backward(hidden, weight, targets, bias, log_z, *low_rank_tensors)
+        if not compute_entropy:
+            entropy = hidden.new_zeros((hidden.shape[0],))
+        ctx.save_for_backward(hidden, weight, targets, bias, log_z, entropy, *low_rank_tensors)
         ctx.has_bias = bias.numel() > 0
         ctx.temperature = temperature
         ctx.logit_scale = logit_scale
         ctx.softcap = softcap
+        ctx.compute_entropy = compute_entropy
+        ctx.entropy_requires_grad = entropy_requires_grad
         ctx.scalings = scalings
-        ctx.mark_non_differentiable(entropy)
+        if not entropy_requires_grad:
+            ctx.mark_non_differentiable(entropy)
         return logprobs, entropy
 
     @staticmethod
-    def backward(ctx, grad_logprobs, _grad_entropy):
-        hidden, weight, targets, bias, log_z, *low_rank_tensors = ctx.saved_tensors
+    def backward(ctx, grad_logprobs, grad_entropy):
+        hidden, weight, targets, bias, log_z, entropy, *low_rank_tensors = ctx.saved_tensors
         bias = bias if ctx.has_bias else None
         needs_hidden, needs_weight, _, needs_bias = ctx.needs_input_grad[:4]
-        needs_low_rank = ctx.needs_input_grad[9:]
+        needs_low_rank = ctx.needs_input_grad[10:]
         with _autocast_off(hidden.device):
             grad_hidden, grad_weight, grad_bias, grad_low_rank = _logprobs_backward(
                 hidden,
@@ -373,6 +411,8 @@ class _HeadLogprobFunction(torch.autograd.Function):
                     [needs_low_rank[i : i + 3] for i in range(0, len(needs_low_rank), 3)],
                 ),
                 _low_rank_deltas(ctx.scalings, low_rank_tensors),
+                grad_entropy=grad_entropy if ctx.entropy_requires_grad else None,
+                entropy=entropy if ctx.entropy_requires_grad else None,
             )
         grad_low_rank_tensors = [
             None if grad is None else grad.to(tensor.dtype)
@@ -383,6 +423,7 @@ class _HeadLogprobFunction(torch.autograd.Function):
             None if grad_weight is None else grad_weight.to(weight.dtype),
             None,
             None if grad_bias is None else grad_bias.to(bias.dtype),
+            None,
             None,
             None,
             None,
@@ -422,6 +463,7 @@ def chunked_head_logprobs(
     logit_scale: float | None = None,
     softcap: float | None = None,
     compute_entropy: bool = False,
+    entropy_requires_grad: bool = False,
     low_rank: Sequence[LowRankDelta] = (),
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``(logps, entropy)`` of ``targets`` under ``softcap(logit_scale · (hidden @ weight.T + Σ delta + bias)) /
@@ -429,7 +471,9 @@ def chunked_head_logprobs(
     ``(V, H)``. ``targets`` is ``(...)``, one per position, or ``(..., m)`` (``hidden``'s leading shape plus ``m``),
     ``m`` per position sharing its one ``log Z``: column 0 the sampled token, the rest candidate ids; an id below 0 is
     masked, its log-prob ``-inf`` and its gradient zero. ``logps`` is shaped like ``targets``, ``entropy`` like one
-    target per position. The ``(..., m)`` form compiles a pair of tile graphs of its own, so a run's first call in each
+    target per position. ``entropy_requires_grad`` trains through the entropy's gradient, as TRL's
+    ``selective_log_softmax_and_entropy`` does on its bonus path; ``False`` keeps the entropy a detached diagnostic.
+    The ``(..., m)`` form compiles a pair of tile graphs of its own, so a run's first call in each
     form is its warm-up. Raises ``ValueError`` on a ``low_rank`` delta whose shapes do not match the head."""
     _validate_low_rank(hidden, weight, low_rank)
     multi = targets.dim() > 1 and targets.shape[:-1] == hidden.shape[:-1]
@@ -448,6 +492,7 @@ def chunked_head_logprobs(
         logit_scale,
         softcap,
         compute_entropy,
+        entropy_requires_grad and compute_entropy,
         tuple(delta.scaling for delta in low_rank),
         *low_rank_tensors,
     )

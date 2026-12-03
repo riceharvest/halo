@@ -28,17 +28,13 @@ def reject_unhonored_trl_options(
     training_args, *, use_chunked_grpo_logprobs: bool, needs_custom_dataloader: bool, args: tuple, kwargs: dict
 ) -> None:
     """``use_adaptive_entropy`` keeps its coefficient in a sidecar TRL restores only through the base optimizer load,
-    which a sharded resume replaces. ``entropy_coef`` trains through the entropy's gradient, which the chunked sweep
-    detaches. The DP-sharded loader's prompt-group sampler needs a dataset with a length."""
+    which a sharded resume replaces. The DP-sharded loader's prompt-group sampler needs a dataset with a length. The
+    chunked sweep's entropy trains through its gradient wherever TRL's own scorer would (its ``entropy_coef`` path),
+    and stays a detached diagnostic elsewhere."""
     if training_args.use_adaptive_entropy:
         raise ValueError(
             "use_adaptive_entropy is not supported: a sharded resume does not restore TRL's adaptive "
             "entropy coefficient. Set a fixed entropy_coef instead."
-        )
-    if training_args.entropy_coef != 0.0 and use_chunked_grpo_logprobs:
-        raise ValueError(
-            f"entropy_coef={training_args.entropy_coef} trains nothing with use_chunked_grpo_logprobs: the "
-            "chunked sweep returns a detached entropy. Set entropy_coef: 0.0 or turn the chunked sweep off."
         )
     if not needs_custom_dataloader:
         return

@@ -147,6 +147,42 @@ def test_nothing_a_run_meets_mid_way_compiles_a_graph(monkeypatch, small_tiles):
     assert counters["stats"]["unique_graphs"] == 2
 
 
+def test_training_through_the_entropy_adds_no_graph(monkeypatch, small_tiles):
+    """The entropy's upstream rides the log-probs' backward tile as a zero row tensor where the entropy is detached,
+    so a run that turns the bonus on mid-way compiles nothing more, and a run that never differentiates it pays only
+    the arithmetic."""
+    monkeypatch.setattr(head_logprobs, "_COMPILED_DEVICE_TYPES", frozenset({"cpu"}))
+    hidden, weight, bias_value, targets, upstream = _inputs(ROWS, VOCAB, seed=0)
+
+    def sweep(entropy_requires_grad: bool, bonus: bool):
+        leaves = [t.clone().requires_grad_(True) for t in (hidden, weight, bias_value)]
+        logps, entropy = head_logprobs.chunked_head_logprobs(
+            leaves[0],
+            leaves[1],
+            targets,
+            leaves[2],
+            0.8,
+            logit_scale=3.0,
+            softcap=2.0,
+            compute_entropy=True,
+            entropy_requires_grad=entropy_requires_grad,
+        )
+        loss = (logps * upstream).sum()
+        if bonus:
+            loss = loss + entropy.sum()
+        loss.backward()
+        return logps.detach(), entropy.detach(), *(leaf.grad for leaf in leaves)
+
+    detached = sweep(entropy_requires_grad=False, bonus=False)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+        unused = sweep(entropy_requires_grad=True, bonus=False)
+        trained = sweep(entropy_requires_grad=True, bonus=True)
+    assert counters["stats"]["unique_graphs"] == 2, "one forward and one backward graph serve all three modes"
+    _assert_same(unused, detached)
+    torch.testing.assert_close(trained[0], detached[0])
+    assert (trained[2] - detached[2]).abs().max() > 0.0, "training through the entropy must move the gradient"
+
+
 def test_candidate_targets_compile_one_graph_pair_of_their_own(monkeypatch, small_tiles):
     # The (rows, m) form is a run's second scoring form: its pair compiles at its first call, and a new candidate
     # count, row count or vocabulary then reuses it.

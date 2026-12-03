@@ -120,7 +120,7 @@ TRL sends `top_k`, `min_p` and `repetition_penalty` on every request, so the mod
 - **TRL's `use_liger_kernel` is off:** it routes the log-probs through TRL's chunked LM head, past the family's head transform. Model-level Liger kernels still apply.
 - **`text_only_model` is refused** by the script: the sync forwards names verbatim, and the text-only sibling's `model.layers.*` would miss a multimodal server's `model.language_model.layers.*`.
 - **Token budget refused at load:** `reject_unsupported_model` sizes `per_device_train_batch_size × (max_prompt_length + max_completion_length)` against the proxy-GIN ceiling on a group spanning NVLink domains (cross-node EP) before any weight is read ([Dispatch token ceiling](../../infrastructure/deepep.md#dispatch-token-ceiling)).
-- **Refused at construction** (online and async GRPO): `use_adaptive_entropy` (a sharded resume does not restore its coefficient), a non-zero `entropy_coef` with `use_chunked_grpo_logprobs` (the chunked sweep returns a detached entropy), and an `IterableDataset` on the DP-sharded loader that TP, ETP and pre-sharded datasets use.
+- **Refused at construction** (online and async GRPO): `use_adaptive_entropy` (a sharded resume does not restore its coefficient), and an `IterableDataset` on the DP-sharded loader that TP, ETP and pre-sharded datasets use. A non-zero `entropy_coef` is honored on both scoring paths: the chunked sweep trains through the entropy's gradient where TRL's own scorer does.
 
 ## GRPO objective for verifiable rewards
 
@@ -150,7 +150,7 @@ The trainer's tokenizer renders each prompt and TRL sends vLLM the token ids, so
 
 ## Chunked log-probs
 
-`use_chunked_grpo_logprobs: true` replaces the full `[B, T, vocab]` logits with a vocab-chunked softmax, for large vocabularies with long completions ([Offline GRPO](offline.md#memory-chunked-log-probs), [limits](../async-grpo/performance.md#chunked-log-probs)). Here a multimodal batch falls back to the full path.
+`use_chunked_grpo_logprobs: true` replaces the full `[B, T, vocab]` logits with a vocab-chunked softmax, for large vocabularies with long completions ([Offline GRPO](offline.md#memory-chunked-log-probs), [limits](../async-grpo/performance.md#chunked-log-probs)). Here a multimodal batch falls back to the full path. The sweep scores the completion tokens only, and a non-zero `entropy_coef` trains through the entropy it computes on the same tiles, so the bonus costs no `[B, T, vocab]` plane either; the no-grad passes keep the entropy a detached diagnostic.
 
 ## Packed micro-batches
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """TRL options the on-policy trainers would drop are refused: ``use_adaptive_entropy`` (sidecar a sharded resume never
-restores), chunked ``entropy_coef`` (detached, no gradient), ``IterableDataset`` (the sampler needs a length)."""
+restores), ``IterableDataset`` (the sampler needs a length). A static ``entropy_coef`` is honored on both scoring paths:
+the chunked sweep trains through the entropy's gradient wherever TRL's own scorer does."""
 
 from types import SimpleNamespace
 
@@ -41,9 +42,10 @@ def test_adaptive_entropy_is_refused(begin):
         begin(config=_training_args(use_adaptive_entropy=True))
 
 
-def test_an_entropy_bonus_is_refused_only_on_the_chunked_sweep(begin):
-    with pytest.raises(ValueError, match="detached entropy"):
-        begin(chunked=True, config=_training_args(entropy_coef=0.01))
+def test_a_static_entropy_bonus_is_accepted_on_both_scoring_paths(begin):
+    # Refusing it on the chunked sweep forced the vocabulary-wide logits the sweep exists to avoid, so a model with a
+    # 200k-vocabulary head could not use the bonus at all.
+    begin(chunked=True, config=_training_args(entropy_coef=0.01))
     begin(chunked=False, config=_training_args(entropy_coef=0.01))
 
 

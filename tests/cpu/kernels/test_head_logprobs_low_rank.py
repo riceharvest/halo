@@ -98,6 +98,35 @@ def test_the_sweep_matches_autograd_through_two_adapters(candidates):
         torch.testing.assert_close(grad, expected, rtol=1e-5, atol=1e-5, msg=name)
 
 
+@pytest.mark.parametrize("candidates", [False, True], ids=["sampled", "candidates"])
+def test_the_entropy_bonus_reaches_every_operand_through_two_adapters(candidates):
+    """``dH/dz = -p · (log p + H)`` reaches each adapter's ``A`` and ``B`` as exactly as the log-probs' own term:
+    the bonus would otherwise train a head that the LoRA path never touches."""
+    hidden, weight, bias, deltas = _operands()
+    targets = _targets(candidates)
+    operands = [hidden, weight, bias, *(t for d in deltas for t in (d.inputs, d.down, d.up))]
+    logps, entropy = chunked_head_logprobs(
+        hidden,
+        weight,
+        targets,
+        bias,
+        TEMPERATURE,
+        logit_scale=LOGIT_SCALE,
+        softcap=SOFTCAP,
+        compute_entropy=True,
+        entropy_requires_grad=True,
+        low_rank=deltas,
+    )
+    got = torch.autograd.grad(_weighted(logps) + _weighted(entropy), operands)
+    want_logps, want_entropy = _reference(hidden, weight, bias, deltas, targets)
+    want = torch.autograd.grad(_weighted(want_logps) + _weighted(want_entropy), operands)
+    torch.testing.assert_close(entropy, want_entropy.float(), rtol=1e-5, atol=1e-5)
+    names = ["hidden", "weight", "bias", *(f"{n}{i}" for i in range(len(deltas)) for n in ("inputs", "down", "up"))]
+    for name, grad, expected in zip(names, got, want, strict=True):
+        torch.testing.assert_close(grad, expected, rtol=1e-5, atol=1e-5, msg=name)
+    assert all(d.down.grad is None and d.up.grad is None for d in deltas), "autograd.grad leaves the leaves untouched"
+
+
 GEMMS = (torch.ops.aten.mm.default, torch.ops.aten.addmm.default)
 
 
