@@ -419,7 +419,7 @@ def test_fuser_fuse_gate_up_values(tmp_path):
         tensors[f"model.layers.0.mlp.experts.{e}.down_proj.weight"] = torch.randn(H, M)
     save_file(tensors, str(tmp_path / "model.safetensors"))
 
-    wm = {k: "model.safetensors" for k in tensors}
+    wm = dict.fromkeys(tensors, "model.safetensors")
     model_keys = {
         "model.layers.0.mlp.experts.gate_up_proj",
         "model.layers.0.mlp.experts.down_proj",
@@ -433,6 +433,54 @@ def test_fuser_fuse_gate_up_values(tmp_path):
     for e in range(2):
         assert torch.allclose(fused[e, :M], gate[e])
         assert torch.allclose(fused[e, M:], up[e])
+
+
+def test_fuser_fuse_gate_up_is_bit_identical_to_cat_then_stack(tmp_path):
+    """The preallocated fuse must match ``torch.cat`` + ``torch.stack`` bit for bit (bf16 included)."""
+    torch.manual_seed(0)
+    H, M = 16, 32
+    for dtype in (torch.float32, torch.bfloat16):
+        gate = {e: torch.randn(M, H, dtype=dtype) for e in range(3)}
+        up = {e: torch.randn(M, H, dtype=dtype) for e in range(3)}
+        tensors = {}
+        for e in range(3):
+            tensors[f"model.layers.0.mlp.experts.{e}.gate_proj.weight"] = gate[e]
+            tensors[f"model.layers.0.mlp.experts.{e}.up_proj.weight"] = up[e]
+        save_file(tensors, str(tmp_path / f"fused-{dtype}.safetensors"))
+        wm = dict.fromkeys(tensors, f"fused-{dtype}.safetensors")
+        model_keys = {"model.layers.0.mlp.experts.gate_up_proj"}
+        fuser = ExpertFuser(ep_start=0, ep_end=3)
+        tasks = fuser.detect_tasks(wm, _identity_mapping(wm), model_keys)
+        handles = {
+            f"fused-{dtype}.safetensors": safe_open(
+                str(tmp_path / f"fused-{dtype}.safetensors"), framework="pt", device="cpu"
+            )
+        }
+        gate_up_task = next(t for t in tasks if t.kind == "gate_up")
+        fused = fuser._fuse_gate_up(gate_up_task, handles)
+        expected = torch.stack([torch.cat([gate[e], up[e]], dim=0) for e in range(3)], dim=0)
+        assert fused.shape == (3, 2 * M, H)
+        assert fused.dtype == expected.dtype
+        assert torch.equal(fused, expected), f"dtype {dtype}: preallocated fuse differs from cat+stack"
+
+
+def test_fuser_fuse_gate_up_rejects_ragged_expert_halves(tmp_path):
+    """Halves of differing shapes across experts must fail loud, not fuse a ragged bank."""
+    tensors = {
+        "model.layers.0.mlp.experts.0.gate_proj.weight": torch.randn(5, 8),
+        "model.layers.0.mlp.experts.0.up_proj.weight": torch.randn(5, 8),
+        "model.layers.0.mlp.experts.1.gate_proj.weight": torch.randn(6, 8),
+        "model.layers.0.mlp.experts.1.up_proj.weight": torch.randn(5, 8),
+    }
+    save_file(tensors, str(tmp_path / "ragged.safetensors"))
+    wm = dict.fromkeys(tensors, "ragged.safetensors")
+    model_keys = {"model.layers.0.mlp.experts.gate_up_proj"}
+    fuser = ExpertFuser(ep_start=0, ep_end=2)
+    tasks = fuser.detect_tasks(wm, _identity_mapping(wm), model_keys)
+    handles = {"ragged.safetensors": safe_open(str(tmp_path / "ragged.safetensors"), framework="pt", device="cpu")}
+    gate_up_task = next(t for t in tasks if t.kind == "gate_up")
+    with pytest.raises(ValueError, match="disagree"):
+        fuser._fuse_gate_up(gate_up_task, handles)
 
 
 _GATELESS = "mixer.experts"
