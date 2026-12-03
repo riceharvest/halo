@@ -1,0 +1,78 @@
+# Muse Glimmer 30B — Stage 1 LoRA SFT, championship recipe v1 (RL-ready base).
+#
+# Light adapter training of the language model's attention projections for the
+# `ft-meta` execution-verified corpus (PyTorch/Triton/Blackwell kernel
+# engineering): r=16, alpha=32, LR 1e-4 cosine, warmup 3 steps, 2 epochs. The
+# vision tower and projector stay frozen and see no row. Stage 2 GRPO
+# (`grpo_rlvr_v1.yaml`) resumes the adapter this recipe writes.
+#
+# Model identity: meta-models/Muse-Glimmer-30B (pinned revision below), the
+# dense muse_glimmer composite (vision tower + text decoder) that loads whole
+# as MuseGlimmerForConditionalGeneration; text rows never reach the tower.
+#
+# LoRA scope keeps the recipe's tested seven-projection language-model target
+# (the ultrachat-lora recipe's regex): both attention linears and the MLP
+# linears of the language model only. A name list would also match the vision
+# tower's q/k/v and each attention's output gate, so the regex stays anchored
+# on `language_model.layers`.
+#
+# Launch (1x B200/B300, after the dataset lands at data/ft_meta/train.jsonl):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/sft.py ft_meta/configs/sft_lora_v1.yaml \
+#     --dataset data/ft_meta/train.jsonl --report_to=none
+
+# --- Model ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- Dataset ---
+dataset:
+- data/ft_meta/train.jsonl
+conversation_field: messages
+test_size: 0.05
+dataset_num_proc: 8
+
+# --- LoRA (r=16, alpha=32 on the language model's seven projections; tower and projector frozen) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\\.layers\\.\\d+\\.(self_attn\\.(original_attention\\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))'
+
+# --- Sequence ---
+packing: true
+max_length: 4096
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 2
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Optimizer & LR (conservative: short warmup, cosine decay, fixed seed) ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 3
+num_train_epochs: 2.0
+seed: 42
+
+# --- Checkpointing, eval & logging (the adapter Stage 2 resumes lives here) ---
+output_dir: checkpoints/muse-glimmer-30b-sft-lora-v1
+save_total_limit: 2
+eval_strategy: steps
+eval_steps: 50
+logging_steps: 1
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 8
+remove_unused_columns: false
+
+# --- Tokens & chat template ---
+# The hub template stamps the day it renders into its default system block and reads no reasoning_effort; this one
+# renders a row alike on any day and states a row's level (reasoning_effort_field) as the model's reasoning strength.
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
+# Every assistant segment opens with it; the model writes its recipient (" to=user", " to=self", " to=<tool>") after
+# it, and a turn ends at <|eot|>.
+assistant_message_template: "<|start|>assistant"

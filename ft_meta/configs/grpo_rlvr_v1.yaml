@@ -1,0 +1,93 @@
+# Muse Glimmer 30B — Stage 2 offline GRPO / RLVR over the execution verifier reward.
+#
+# Resumes the Stage 1 adapter (`sft_lora_v1.yaml`'s output) and trains it further on
+# prompt/completions/rewards rows built by `ft_meta/rlvr_reward.py`: G sampled
+# completions per prompt scored 1.0 (all tests pass) / 0.1-or-0.0 (anything
+# else). Offline GRPO is the route because no pinned rollout engine serves the
+# family's composite on the Modal node the same way the base sft/glimmer
+# offline recipe runs FSDP2 on one 8-GPU node; the reward is pre-computed on
+# CPU, so the B200/B300 node trains with no rollout server at all.
+#
+# KL guard: `kl_beta: 0.1` scores the policy against its own adapters-disabled
+# reference (PEFT `ADAPTERS_OFF` mode — no separate ref model, no extra memory).
+# With the vision tower and projector frozen (language-model attention/MLP
+# adapters only, same target modules as Stage 1), the KL term is what stops the
+# execution signal from collapsing general capability into degenerate
+# always-pass shapes.
+#
+# Launch (after Stage 1; <rows> from rlvr_reward --output):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/grpo/offline.py ft_meta/configs/grpo_rlvr_v1.yaml \
+#     --dataset data/ft_meta/grpo_rows.jsonl \
+#     --model_name_or_path checkpoints/muse-glimmer-30b-sft-lora-v1 \
+#     --report_to=none
+#
+# The --model_name_or_path override resumes the Stage 1 checkpoint directory: the
+# adapter files beside the base weights load first, then GRPO continues from them.
+
+# --- Model (overridden on the CLI to the Stage 1 checkpoint; base id as fallback) ---
+model_name_or_path: meta-models/Muse-Glimmer-30B
+model_revision: 1297fd7dfeac4598948a5d15886968435c81c2b7
+use_liger_kernel: false               # the family's Liger spec fuses only the loss until a GPU row checks the rest
+
+# --- LoRA (same language-model attention/MLP targets as Stage 1; the checkpoint's adapters load, then keep training) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\\.layers\\.\\d+\\.(self_attn\\.(original_attention\\.)?(q_proj|k_proj|v_proj|o_proj)|mlp\\.(gate_proj|up_proj|down_proj))'
+
+# --- Dataset (the rlvr_reward row builder writes this file: prompt/completions/rewards) ---
+dataset:
+- data/ft_meta/grpo_rows.jsonl
+test_size: 0.05
+
+# --- Offline GRPO hyperparameters (G=8 groups, KL-guarded, degenerate groups dropped) ---
+loss_type: dapo
+advantage_method: quantile_norm
+drop_degenerate_groups: true
+kl_beta: 0.1
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+use_chunked_grpo_logprobs: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+
+# --- Sequence lengths (execution prompts are short; completions hold one code block) ---
+max_prompt_length: 2048
+max_completion_length: 2048
+
+# --- Output ---
+output_dir: checkpoints/muse-glimmer-30b-grpo-rlvr-v1
+save_steps: 50
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- Tokens & chat template ---
+# The hub template stamps the day it renders into its default system block; this one renders a row alike on any day.
+chat_template: jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja
+force_chat_template: true
