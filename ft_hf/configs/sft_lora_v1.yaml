@@ -1,0 +1,75 @@
+# ft-hf Stage 1 — Qwen3-4B light LoRA SFT on the execution-verified HF data-pipeline rows.
+#
+# The rows were taught by three teacher models, executed against a self-test the teacher
+# never saw, and kept only when that test passed *and* rejected a stub (380 rows; the
+# receipt is in the dataset card). Stage 2 (`grpo_rlvr_v1.yaml`) resumes `output_dir` below,
+# so the adapter rank/alpha here and there must stay identical: r=16, alpha=32, attention
+# projections only, base frozen.
+#
+# Sized for one 24 GB card with room to spare, so a B200/B300 run is minutes rather than an
+# hour: 4,096 packed tokens, batch 8 accumulating 2 (16 rows per step), two epochs over 380
+# rows. `train_on_completions_only` keeps the loss on the answer, not the instruction.
+#
+# Launch (local or Modal 1x B200; Stage 2 resumes the checkpoint written here):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/sft.py ft_hf/configs/sft_lora_v1.yaml \
+#     --dataset data/ft_hf/train.jsonl --report_to=none
+
+# --- Model (the Hub ID and revision Halo's reference rows pin) ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+model_revision: cdbee75f17c01a7cc42f958dc650907174af0554
+assistant_message_template: "<|im_start|>assistant\n"
+
+# --- Dataset (messages: system/user/assistant, one verified solution per row) ---
+dataset:
+- data/ft_hf/train.jsonl
+conversation_field: messages
+test_size: 0.01
+train_on_completions_only: true
+
+# --- LoRA (r=16, alpha=32 on the attention projections; the base stays frozen) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+
+# --- Sequence (short code answers; packed, so padding never enters the loss) ---
+packing: true
+max_length: 4096
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 2
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Optimizer & LR (short warmup: 380 rows is a small fine-tune, not a pretraining run) ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 3
+num_train_epochs: 2.0
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+data_seed: 42
+
+# --- Checkpointing, eval & logging (the adapter Stage 2 resumes lives here) ---
+output_dir: checkpoints/ft-hf-qwen3-4b-sft-lora-v1
+save_strategy: steps
+save_steps: 50
+save_total_limit: 2
+save_only_model: true
+eval_strategy: steps
+eval_steps: 50
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
