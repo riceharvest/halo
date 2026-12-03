@@ -36,8 +36,9 @@ from halo.models.attention.selection import is_flash_attn_implementation
 MASK_READING_ATTENTION: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
 
 #: Masks the shape every step reuses: a run forwards the same (P, G, C) every micro-batch, so building the block
-#: mask once per shape is worth more than it costs. Bounded because a growing set would hold one L x L grid each.
-_MASK_CACHE: dict[tuple[int, int, int, str], torch.Tensor] = {}
+#: mask once per shape is worth more than it costs. Lowercase because it is mutable, and bounded because a growing
+#: set would hold one L x L grid each.
+_mask_cache: dict[tuple[int, int, int, str], torch.Tensor] = {}
 _MASK_CACHE_LIMIT = 4
 
 
@@ -181,7 +182,7 @@ def fold_groups(
 def _block_mask(prompt_length: int, completions: int, width: int, *, device: torch.device) -> torch.Tensor:
     """``[1, 1, L, L]`` bool: the prompt causal, completion ``i`` reading the prompt and its own tokens only."""
     key = (prompt_length, completions, width, str(device))
-    cached = _MASK_CACHE.get(key)
+    cached = _mask_cache.get(key)
     if cached is not None:
         return cached
     length = prompt_length + completions * width
@@ -195,9 +196,9 @@ def _block_mask(prompt_length: int, completions: int, width: int, *, device: tor
         allow[start : start + width, :prompt_length] = True
         allow[start : start + width, start : start + width] = within
     mask = allow[None, None]
-    if len(_MASK_CACHE) >= _MASK_CACHE_LIMIT:
-        _MASK_CACHE.clear()
-    _MASK_CACHE[key] = mask
+    if len(_mask_cache) >= _MASK_CACHE_LIMIT:
+        _mask_cache.clear()
+    _mask_cache[key] = mask
     return mask
 
 

@@ -65,6 +65,7 @@ from halo.trainers.grpo.objective.offline_loss import (
     offline_loss_normalizer,
     offline_token_objective,
 )
+from halo.trainers.grpo.offline.group_prefix_fold import fold_and_score, reject_unsupported_folding
 from halo.trainers.grpo.offline.group_rows import tokenize_offline_splits
 from halo.trainers.grpo.offline.group_sampler import GroupedLoaderMixin
 from halo.trainers.grpo.offline.offline_rules import (
@@ -78,7 +79,6 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
-from halo.trainers.grpo.offline.shared_prefix import fold_and_score, reject_unsupported_folding
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,9 @@ class OfflineGRPOTrainer(
     POLICY_GRADIENT_LOSS = True
     # Each micro-batch divides by its share of the step's denominator, so the parent's grad-accum division stands.
     LOSS_IS_OWN_MEAN = True
+    # Off by default, and a class attribute rather than only an instance one: a trainer built without ``__init__``
+    # (as the row-level loss tests do) reads the default instead of raising on a missing attribute.
+    shared_prompt_folding: bool = False
 
     # Buffered per-sample key → logged sign prefixes (unclamped: negative side only, where it binds).
     _SIGN_METRIC_KEYS = {

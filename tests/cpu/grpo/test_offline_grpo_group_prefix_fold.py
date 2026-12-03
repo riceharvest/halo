@@ -15,7 +15,7 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from trl.trainer.utils import selective_log_softmax
 
 from halo.trainers.grpo.objective.offline_loss import offline_loss, offline_token_objective
-from halo.trainers.grpo.offline.shared_prefix import (
+from halo.trainers.grpo.offline.group_prefix_fold import (
     MASK_READING_ATTENTION,
     fold_and_score,
     fold_groups,
@@ -310,3 +310,7 @@ def test_pack_folds_refuses_groups_of_two_shapes():
     )
     with pytest.raises(ValueError, match="groups of one shape"):
         pack_folds(folds)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
