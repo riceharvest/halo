@@ -300,6 +300,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     LigerFamilySpec(
         model_types=("muse_glimmer", "muse_glimmer_text"),
         modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        rope=True,
         rms_norm=("MuseGlimmerTextCenteredRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_offset=1.0,
