@@ -4,11 +4,13 @@ every input's gradient over the shapes a row takes, the live bytes a scan holds 
 materializes, and the fused Triton module's gate, which refuses every call on this machine and compiles nothing."""
 
 import ast
+import inspect
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 import torch
+import triton.language as tl
 from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
@@ -503,6 +505,32 @@ def test_a_warming_call_refuses_a_layout_the_kernels_do_not_declare(fused_knob, 
     with pytest.raises(ValueError, match="power-of-two chunk_size"):
         mamba2_ssd_triton.warm_fused_scan_kernels(torch.device("cuda"), torch.bfloat16, 128, 64, 128, 8, 96)
     assert mamba2_ssd_triton.compiled_variants() == frozenset()
+
+
+def test_the_backward_rebuilds_the_decay_tiles_instead_of_holding_them():
+    """Each position's cumulated decay and each chunk's total are arithmetic on the decayed ``dt``, which the node
+    already saves. Holding them as well costs ``batch * length * heads`` fp32 per layer, and the release's shape is
+    16 MiB a layer at 32k tokens: the backward asks the same helper the forward did for them."""
+    forward = inspect.getsource(mamba2_ssd_triton._Mamba2SSDTritonFn.forward)
+    backward = inspect.getsource(mamba2_ssd_triton._Mamba2SSDTritonFn.backward)
+    assert "held.cumsum" not in forward, "the cumulated decay is saved across the network again"
+    assert "held.totals" not in forward, "the chunk totals are saved across the network again"
+    assert "_decay_tiles(" in backward, "the backward does not rebuild the tiles"
+
+
+def test_the_intra_chunk_decay_floors_its_gap_before_the_exponential():
+    """Above the diagonal the decayed gap is positive -- up to a chunk's whole total decay, -90 at a release-scale
+    ``A * dt`` -- and ``exp`` of that is an infinity. Both kernels floor the gap rather than the exponential, so no
+    infinity is ever formed, and the floor is spelled once as a constexpr Triton can read from a kernel."""
+    assert isinstance(mamba2_ssd_triton._MASKED_GAP, tl.constexpr)
+    tree = ast.parse(pathlib.Path(mamba2_ssd_triton.__file__).read_text())
+    bodies = {
+        node.name: ast.get_source_segment(pathlib.Path(mamba2_ssd_triton.__file__).read_text(), node)
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    for name in ("_intra_chunk_kernel", "_chunk_backward_kernel"):
+        assert "_MASKED_GAP" in bodies[name], f"{name} exponentiates the unmasked gap"
 
 
 if __name__ == "__main__":

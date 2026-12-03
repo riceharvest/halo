@@ -1,7 +1,9 @@
 """A fused Triton Mamba-2 SSD scan for CUDA, off by default and not validated on the target hardware. With
-``HALO_MAMBA2_SSD_TRITON`` set and the call's layout warmed, five forward launches and six backward ones replace the
-PyTorch scan's materialized intermediates; every other call runs :func:`halo.kernels.mamba2_ssd.chunk_scan`. No B300
-has run this: both passes were checked in bf16 and fp32 on one Ampere card, and in float64 by ``tests/cpu``, against
+``HALO_MAMBA2_SSD_TRITON`` set and the call's layout warmed, five forward launches and eight backward ones replace the
+PyTorch scan's materialized intermediates; every other call runs :func:`halo.kernels.mamba2_ssd.chunk_scan`. The one
+fp32 tile a step carries per layer is the decayed ``dt``: the per-chunk cumulated decays and totals are arithmetic on
+it, so the backward's first launch rebuilds them instead of the node holding them. No B300 has run this: both passes
+were checked in bf16 and fp32 on one Ampere card, and in float64 by ``tests/cpu``, against
 :mod:`tests.common.mamba2_ssd_reference`, the same launches in the same order.
 """
 
@@ -28,6 +30,9 @@ _BLOCK_P = 64
 _BLOCK_N = 64
 _MIN_EXTENT = 16
 _MAX_CHUNK = 128
+# What a masked decayed gap is floored at: ``exp`` of it is zero in fp32, where the gap above the diagonal -- a whole
+# chunk's total decay, positive -- exponentiated as it stands is an infinity.
+_MASKED_GAP = tl.constexpr(-1.0e30)
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # The (device index, dtype, head_dim, state_size, chunk_size, heads_per_group) of every binary compiled or warmed.
 _compiled_variants: set[tuple] = set()
@@ -117,6 +122,26 @@ def layout_reason(
     return None
 
 
+def _decayed(dt: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
+    """``A * dt``, the per-position decay the scan accumulates."""
+    return (A.to(dt.dtype) * dt).contiguous()
+
+
+def _decay_tiles(a: torch.Tensor, chunk_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each position's cumulated decay within its chunk, and each chunk's total.
+
+    Both are arithmetic on ``a`` alone, so the backward rebuilds them from the decayed ``dt`` it already holds rather
+    than keeping them alive across the whole network: one launch against ``batch * length * heads`` fp32 the step
+    would otherwise carry per layer.
+    """
+    batch, length, heads = a.shape
+    chunks = length // chunk_size
+    cumsum = torch.empty((batch, length, heads), dtype=torch.float32, device=a.device)
+    totals = torch.empty((batch, chunks, heads), dtype=torch.float32, device=a.device)
+    _decay_kernel[(batch * chunks, heads)](a, cumsum, totals, chunks, heads, CHUNK=chunk_size, BLOCK=_BLOCK_L)
+    return cumsum, totals
+
+
 @triton.jit(do_not_specialize=["n_chunks", "heads"])
 def _decay_kernel(a_ptr, cumsum_ptr, totals_ptr, n_chunks, heads, CHUNK: tl.constexpr, BLOCK: tl.constexpr):
     """Each chunk's cumulated decay over its positions, and the total the chunk folds into the next one's start state."""
@@ -185,11 +210,15 @@ def _intra_chunk_kernel(
         s = start + tl.arange(0, BLOCK_S)
         in_sources = s < CHUNK
         cumsum_s = tl.load(cumsum_ptr + decay_base + s * heads, mask=in_sources, other=0.0)
-        # exp of the decayed gap, its upper triangle zeroed: the masks upstream applies with -inf.
-        decay = tl.where(
-            (s[None, :] <= rows[:, None]) & in_sources[None, :] & in_rows[:, None],
-            tl.exp(cumsum_l[:, None] - cumsum_s[None, :]),
-            0.0,
+        # The decayed gap, floored where upstream's mask applies -inf. The floor goes on the gap rather than on the
+        # exponential: above the diagonal the gap is positive and reaches a chunk's whole total decay, which `exp`
+        # turns into an infinity before the select could discard it.
+        decay = tl.exp(
+            tl.where(
+                (s[None, :] <= rows[:, None]) & in_sources[None, :] & in_rows[:, None],
+                cumsum_l[:, None] - cumsum_s[None, :],
+                _MASKED_GAP,
+            )
         )
         queries = tl.load(
             b_ptr + group_base + s[:, None] * groups * STATE + tl.arange(0, STATE)[None, :],
@@ -400,18 +429,16 @@ def _launch(
     if dt_bias is not None:
         dt = dt + dt_bias.to(dt.dtype)
     dt = F.softplus(dt).float()
-    a = A.to(dt.dtype) * dt
+    a = _decayed(dt, A)
     hidden_states, dt, a, B, C = (tensor.contiguous() for tensor in (hidden_states, dt, a, B, C))
     y = torch.empty((batch, length, heads, head_dim), dtype=torch.float32, device=device)
-    cumsum = torch.empty((batch, length, heads), dtype=torch.float32, device=device)
-    totals = torch.empty((batch, chunks, heads), dtype=torch.float32, device=device)
     states = torch.empty((batch, chunks, heads, head_dim, state_size), dtype=torch.float32, device=device)
     starts = torch.empty_like(states)
     final_state = torch.empty((batch, heads, head_dim, state_size), dtype=torch.float32, device=device)
     initial = torch.zeros_like(final_state) if initial_states is None else initial_states.float().contiguous()
     residual = torch.zeros(heads, dtype=torch.float32, device=device) if D is None else D.float().contiguous()
     rows = triton.cdiv(chunk_size, _BLOCK_L)
-    _decay_kernel[(batch * chunks, heads)](a, cumsum, totals, chunks, heads, CHUNK=chunk_size, BLOCK=_BLOCK_L)
+    cumsum, totals = _decay_tiles(a, chunk_size)
     _intra_chunk_kernel[(batch * chunks, rows, heads)](
         hidden_states,
         dt,
@@ -693,10 +720,12 @@ def _chunk_backward_kernel(
             cumsum_l = tl.load(cumsum_ptr + decay_base + row * heads, mask=in_rows, other=0.0)
             # The decayed gap and every tile below are built on the source axis, the orientation the two consumers of
             # the score tile want, so no tile computed here is transposed inside these loops.
-            decay = tl.where(
-                (s[:, None] <= row[None, :]) & in_s[:, None] & in_rows[None, :],
-                tl.exp(cumsum_l[None, :] - cumsum_s[:, None]),
-                0.0,
+            decay = tl.exp(
+                tl.where(
+                    (s[:, None] <= row[None, :]) & in_s[:, None] & in_rows[None, :],
+                    cumsum_l[None, :] - cumsum_s[:, None],
+                    _MASKED_GAP,
+                )
             )
             keys = tl.load(
                 c_ptr + group_base + row[None, :] * groups * STATE + states[:, None], mask=in_rows[None, :], other=0.0
@@ -1125,8 +1154,6 @@ class _Mamba2SSDTritonFn(torch.autograd.Function):
             dt_bias,
             initial_states,
             held.dt,
-            held.cumsum,
-            held.totals,
             held.states,
             held.starts,
         )
@@ -1137,7 +1164,10 @@ class _Mamba2SSDTritonFn(torch.autograd.Function):
     def backward(ctx, grad_output, grad_final):
         saved = ctx.saved_tensors
         hidden_states, dt, A, B, C, D, dt_bias, initial_states = saved[:8]
-        decayed, cumsum, totals, states, starts = saved[8:]
+        decayed, states, starts = saved[8:]
+        # The two tiles the forward publishes but the step does not carry: rebuilt from the decayed ``dt`` by the same
+        # two helpers the forward used, so they are the forward's own values bit for bit.
+        cumsum, totals = _decay_tiles(_decayed(decayed, A), ctx.chunk_size)
         grads = _launch_backward(
             hidden_states,
             decayed,
