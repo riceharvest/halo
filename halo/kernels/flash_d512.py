@@ -1,6 +1,8 @@
 """Causal attention in Triton for a head wider than FlashAttention's 256, over native GQA and an optional row mask:
 the head dimension is the MMA k-loop, split into four 16-aligned chunks, so no program holds a wider accumulator than
-one chunk and no ``S x S`` score matrix is ever materialised."""
+one chunk and no ``S x S`` score matrix is ever materialised. The backward is two passes, one over the query tiles for
+dQ and one over the key tiles for dK/dV: a key tile owns its own dK/dV, so the second pass writes them outright instead
+of accumulating them into fp32 atomics that a K/V head's query heads contend on."""
 
 from __future__ import annotations
 
@@ -49,6 +51,15 @@ def launch_config(device: torch.device) -> LaunchConfig:
     if device.type != "cuda":  # Triton's interpreter, which is where the CPU tests run this
         return DEFAULT_LAUNCH_CONFIG
     return LAUNCH_CONFIGS.get(torch.cuda.get_device_capability(device)[0], DEFAULT_LAUNCH_CONFIG)
+
+
+def backward_config(config: LaunchConfig) -> LaunchConfig:
+    """The tile both backward passes run: each holds more accumulator state than a forward program does -- four dQ
+    accumulators beside the score and probability tiles in the query pass, four dK and four dV accumulators in the key
+    pass -- so each takes half the key tile. Measured on a 99 KiB SM (Ampere), a 32-row program takes 106 KiB for the
+    query pass and 135 KiB for the key pass at a 32-key tile, against 43 KiB for the forward, and 86 and 100 KiB at a
+    16-key tile. A key pass also walks the ``GROUP`` query heads that read its tile, so its grid is the narrower one."""
+    return config._replace(keys=max(config.keys // 2, MIN_CHUNK))
 
 
 def chunk_width(head_dim: int) -> int:
@@ -220,7 +231,7 @@ def _forward_kernel(
 
 
 @triton.jit(do_not_specialize=["n_tokens"])
-def _backward_kernel(
+def _backward_query_kernel(
     Q,
     K,
     V,
@@ -229,8 +240,7 @@ def _backward_kernel(
     MASKS,
     DO,
     DQ,
-    DK,
-    DV,
+    DELTA,
     scale,
     n_tokens,
     qsb,
@@ -251,12 +261,6 @@ def _backward_kernel(
     dqb,
     dqh,
     dqs,
-    dkb,
-    dkh,
-    dks,
-    dvb,
-    dvh,
-    dvs,
     msb,
     mss,
     GROUP: tl.constexpr,
@@ -267,8 +271,9 @@ def _backward_kernel(
     HAS_MASK: tl.constexpr,
     N_CHUNKS: tl.constexpr = 4,
 ):
-    """The adjoint, one program per (query tile, query head, batch row): dQ lands in its own tile, and dK/dV accumulate
-    in fp32 with atomics, since a K/V head sums the gradients of the query heads that group over it."""
+    """The adjoint's query half, one program per (query tile, query head, batch row): dQ lands in its own tile and
+    ``delta``, the output's dot with its gradient, is published for the key tiles that need it. dK and dV are the other
+    pass's, which is why nothing here is scattered or accumulated twice."""
     block, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     kv_head = head // GROUP
     lane = tl.arange(0, CHUNK)
@@ -279,8 +284,6 @@ def _backward_kernel(
     k_base = K + batch * ksb + kv_head * ksh
     v_base = V + batch * vsb + kv_head * vsh
     dq_base = DQ + batch * dqb + head * dqh
-    dk_base = DK + batch * dkb + kv_head * dkh
-    dv_base = DV + batch * dvb + kv_head * dvh
     mask_base = MASKS + batch * msb
     lse = tl.load(LSE + (batch * tl.num_programs(1) + head) * n_tokens + rows, mask=in_rows, other=0.0)
     # ``delta`` is the output's dot with its gradient over the whole head, so it too sums chunk products.
@@ -298,6 +301,7 @@ def _backward_kernel(
             DO + batch * dob + head * doh + rows[:, None] * dos + dims[None, :], mask=in_rows[:, None], other=0.0
         )
         delta += tl.sum(output.to(tl.float32) * grad_output.to(tl.float32), 1)
+    tl.store(DELTA + (batch * tl.num_programs(1) + head) * n_tokens + rows, delta, mask=in_rows)
     end = n_tokens if HAS_MASK else (block + 1) * BM
     for start in range(0, end, BN):
         keys = start + tile_keys
@@ -325,12 +329,8 @@ def _backward_kernel(
         grad_scores = probabilities * (grad_probabilities - delta[:, None]) * scale
         for chunk in tl.static_range(0, N_CHUNKS):
             dims = chunk * CHUNK + lane
-            query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
             key = tl.load(k_base + keys[:, None] * kss + dims[None, :], mask=in_keys[:, None], other=0.0)
-            grad_output = tl.load(
-                DO + batch * dob + head * doh + rows[:, None] * dos + dims[None, :], mask=in_rows[:, None], other=0.0
-            )
-            grad_scores_input = grad_scores.to(query.dtype)
+            grad_scores_input = grad_scores.to(key.dtype)
             if chunk == 0:
                 grad_query0 += tl.dot(grad_scores_input, key, input_precision="ieee")
             elif chunk == 1:
@@ -339,18 +339,6 @@ def _backward_kernel(
                 grad_query2 += tl.dot(grad_scores_input, key, input_precision="ieee")
             else:
                 grad_query3 += tl.dot(grad_scores_input, key, input_precision="ieee")
-            tl.atomic_add(
-                dk_base + keys[:, None] * dks + dims[None, :],
-                tl.dot(tl.trans(grad_scores_input), query, input_precision="ieee"),
-                mask=in_keys[:, None],
-                sem="relaxed",
-            )
-            tl.atomic_add(
-                dv_base + keys[:, None] * dvs + dims[None, :],
-                tl.dot(tl.trans(probabilities).to(grad_output.dtype), grad_output, input_precision="ieee"),
-                mask=in_keys[:, None],
-                sem="relaxed",
-            )
     for chunk in tl.static_range(0, N_CHUNKS):
         if chunk == 0:
             grad_query = grad_query0
@@ -365,6 +353,139 @@ def _backward_kernel(
             dq_base + rows[:, None] * dqs + dims[None, :],
             grad_query.to(DQ.dtype.element_ty),
             mask=in_rows[:, None],
+        )
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _backward_key_value_kernel(
+    Q,
+    K,
+    V,
+    LSE,
+    MASKS,
+    DO,
+    DELTA,
+    DK,
+    DV,
+    scale,
+    n_tokens,
+    qsb,
+    qsh,
+    qss,
+    ksb,
+    ksh,
+    kss,
+    vsb,
+    vsh,
+    vss,
+    dob,
+    doh,
+    dos,
+    dkb,
+    dkh,
+    dks,
+    dvb,
+    dvh,
+    dvs,
+    msb,
+    mss,
+    GROUP: tl.constexpr,
+    D: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    N_CHUNKS: tl.constexpr = 4,
+):
+    """The adjoint's key half, one program per (key tile, K/V head, batch row): it owns that tile's dK and dV over the
+    whole group of query heads that reads it, so both land with one store per head chunk and no atomic. A causal key
+    tile is reached only by the query tiles whose last row touches it, and a masked one by every query tile."""
+    block, kv_head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    lane = tl.arange(0, CHUNK)
+    keys = block * BN + tl.arange(0, BN)
+    in_keys = keys < n_tokens
+    k_base = K + batch * ksb + kv_head * ksh
+    v_base = V + batch * vsb + kv_head * vsh
+    dk_base = DK + batch * dkb + kv_head * dkh
+    dv_base = DV + batch * dvb + kv_head * dvh
+    mask_base = MASKS + batch * msb
+    heads = tl.num_programs(1) * GROUP
+    grad_key0 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_key1 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_key2 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_key3 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_value0 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_value1 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_value2 = tl.zeros((BN, CHUNK), tl.float32)
+    grad_value3 = tl.zeros((BN, CHUNK), tl.float32)
+    # The first query tile whose last row reaches this key tile, from program-id arithmetic; a masked call takes the
+    # mask's word for it and walks every tile.
+    first = 0 if HAS_MASK else (block * BN) // BM
+    for start in range(first * BM, n_tokens, BM):
+        rows = start + tl.arange(0, BM)
+        in_rows = rows < n_tokens
+        if HAS_MASK:
+            allowed = tl.load(
+                mask_base + rows[:, None] * mss + keys[None, :], mask=in_rows[:, None] & in_keys[None, :], other=0
+            )
+            allowed = allowed != 0
+        else:
+            allowed = in_keys[None, :] & (keys[None, :] <= rows[:, None]) & in_rows[:, None]
+        for group in range(0, GROUP):
+            head = kv_head * GROUP + group
+            position = (batch * heads + head) * n_tokens + rows
+            lse = tl.load(LSE + position, mask=in_rows, other=0.0)
+            delta = tl.load(DELTA + position, mask=in_rows, other=0.0)
+            q_base = Q + batch * qsb + head * qsh
+            do_base = DO + batch * dob + head * doh
+            scores = tl.zeros((BM, BN), tl.float32)
+            grad_probabilities = tl.zeros((BM, BN), tl.float32)
+            for chunk in tl.static_range(0, N_CHUNKS):
+                dims = chunk * CHUNK + lane
+                query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
+                key = tl.load(k_base + keys[:, None] * kss + dims[None, :], mask=in_keys[:, None], other=0.0)
+                value = tl.load(v_base + keys[:, None] * vss + dims[None, :], mask=in_keys[:, None], other=0.0)
+                grad_output = tl.load(do_base + rows[:, None] * dos + dims[None, :], mask=in_rows[:, None], other=0.0)
+                scores = tl.dot(query, tl.trans(key), scores, input_precision="ieee")
+                grad_probabilities = tl.dot(grad_output, tl.trans(value), grad_probabilities, input_precision="ieee")
+            probabilities = tl.where(allowed, tl.exp(scores * scale - lse[:, None]), 0.0)
+            grad_scores = (probabilities * (grad_probabilities - delta[:, None]) * scale).to(Q.dtype.element_ty)
+            weights = probabilities.to(DO.dtype.element_ty)
+            for chunk in tl.static_range(0, N_CHUNKS):
+                dims = chunk * CHUNK + lane
+                query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
+                grad_output = tl.load(do_base + rows[:, None] * dos + dims[None, :], mask=in_rows[:, None], other=0.0)
+                if chunk == 0:
+                    grad_key0 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
+                    grad_value0 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                elif chunk == 1:
+                    grad_key1 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
+                    grad_value1 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                elif chunk == 2:
+                    grad_key2 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
+                    grad_value2 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                else:
+                    grad_key3 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
+                    grad_value3 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+    for chunk in tl.static_range(0, N_CHUNKS):
+        if chunk == 0:
+            grad_key, grad_value = grad_key0, grad_value0
+        elif chunk == 1:
+            grad_key, grad_value = grad_key1, grad_value1
+        elif chunk == 2:
+            grad_key, grad_value = grad_key2, grad_value2
+        else:
+            grad_key, grad_value = grad_key3, grad_value3
+        dims = chunk * CHUNK + lane
+        tl.store(
+            dk_base + keys[:, None] * dks + dims[None, :],
+            grad_key.to(DK.dtype.element_ty),
+            mask=in_keys[:, None],
+        )
+        tl.store(
+            dv_base + keys[:, None] * dvs + dims[None, :],
+            grad_value.to(DV.dtype.element_ty),
+            mask=in_keys[:, None],
         )
 
 
@@ -455,13 +576,18 @@ class _WideHeadCausalAttention(torch.autograd.Function):
         kv_heads = key.shape[1]
         grad_output = _aligned(grad_output)
         grad_query = torch.empty(batch, heads, tokens, head_dim, dtype=query.dtype, device=query.device)
-        grad_key = torch.zeros(key.shape, dtype=torch.float32, device=key.device)
-        grad_value = torch.zeros(value.shape, dtype=torch.float32, device=value.device)
+        grad_key = torch.empty(key.shape, dtype=key.dtype, device=key.device)
+        grad_value = torch.empty(value.shape, dtype=value.dtype, device=value.device)
+        # The query pass reads the output's dot with its gradient once and publishes it, so the key pass reads two
+        # floats a row instead of the whole head's output and its gradient.
+        delta = torch.empty(batch, heads, tokens, dtype=torch.float32, device=query.device)
         config = launch_config(query.device)
+        tile = backward_config(config)
         masked = attention_mask is not None
         mask_strides = (attention_mask.stride(0), attention_mask.stride(2)) if masked else (0, 0)
         if tokens:
-            _backward_kernel[(triton.cdiv(tokens, config.rows), heads, batch)](
+            # The key pass reads ``delta``, so the query pass runs first.
+            _backward_query_kernel[(triton.cdiv(tokens, config.rows), heads, batch)](
                 query,
                 key,
                 value,
@@ -470,8 +596,7 @@ class _WideHeadCausalAttention(torch.autograd.Function):
                 attention_mask if masked else lse,
                 grad_output,
                 grad_query,
-                grad_key,
-                grad_value,
+                delta,
                 ctx.scale,
                 tokens,
                 *query.stride()[:3],
@@ -484,19 +609,47 @@ class _WideHeadCausalAttention(torch.autograd.Function):
                 grad_output.stride(2),
                 grad_output.stride(1),
                 *grad_query.stride()[:3],
+                *mask_strides,
+                GROUP=heads // kv_heads,
+                D=head_dim,
+                CHUNK=chunk_width(head_dim),
+                BM=tile.rows,
+                BN=tile.keys,
+                HAS_MASK=masked,
+                num_warps=tile.warps,
+                num_stages=tile.stages,
+            )  # fmt: skip
+            _backward_key_value_kernel[(triton.cdiv(tokens, tile.keys), kv_heads, batch)](
+                query,
+                key,
+                value,
+                lse,
+                attention_mask if masked else lse,
+                grad_output,
+                delta,
+                grad_key,
+                grad_value,
+                ctx.scale,
+                tokens,
+                *query.stride()[:3],
+                *key.stride()[:3],
+                *value.stride()[:3],
+                grad_output.stride(0),
+                grad_output.stride(2),
+                grad_output.stride(1),
                 *grad_key.stride()[:3],
                 *grad_value.stride()[:3],
                 *mask_strides,
                 GROUP=heads // kv_heads,
                 D=head_dim,
                 CHUNK=chunk_width(head_dim),
-                BM=config.rows,
-                BN=config.keys,
+                BM=tile.rows,
+                BN=tile.keys,
                 HAS_MASK=masked,
-                num_warps=config.warps,
-                num_stages=config.stages,
+                num_warps=tile.warps,
+                num_stages=tile.stages,
             )  # fmt: skip
-        return grad_query, grad_key.to(key.dtype), grad_value.to(value.dtype), None, None
+        return grad_query, grad_key, grad_value, None, None
 
 
 def wide_head_causal_attention(
@@ -509,7 +662,7 @@ def wide_head_causal_attention(
     """``[batch, tokens, heads, head_dim]`` output for a causal ``[batch, heads, tokens, head_dim]`` query, a ``key``
     and ``value`` of ``[batch, kv_heads, tokens, head_dim]`` read in place (no ``repeat_kv`` copy) and an optional bool
     ``[batch, 1, tokens, tokens]`` mask stating which keys each query sees. Raises ``ValueError`` where
-    :func:`wide_head_flash_decline_reason` gives a reason. dK and dV are not deterministic."""
+    :func:`wide_head_flash_decline_reason` gives a reason. Every output and gradient repeats bit for bit."""
     reason = wide_head_flash_decline_reason(query, key, value, attention_mask, causal=True)
     if reason is not None:
         raise ValueError(f"wide-head causal attention cannot serve this call: {reason}")

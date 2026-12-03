@@ -91,10 +91,32 @@ def test_the_warm_up_leaves_a_later_row_nothing_to_compile():
     assert compiled_variants() == warmed, "a call past the warm-up compiled a variant of its own"
 
 
+def test_a_second_backward_returns_the_same_key_and_value_gradients():
+    """The key pass owns a key tile's dK and dV outright, so two backwards over the same operands agree bit for bit.
+    An fp32 atomic into a shared dK or dV -- which is what the pass did while one program per query tile added its
+    share -- leaves the last bit to whichever program arrived last, and `full_determinism` no replay to stand on."""
+    heads, kv_heads, head_dim = LAYOUTS[0]
+    for tokens in TOKENS:
+        for masked in (False, True):
+            query, key, value, mask = operands(heads, kv_heads, tokens, head_dim, masked=masked)
+            upstream = torch.linspace(-1.0, 1.0, query.numel(), device="cuda", dtype=torch.bfloat16)
+            upstream = upstream.reshape(1, tokens, heads, head_dim)
+            grads = []
+            for _ in range(2):
+                again = wide_head_causal_attention(query, key, value, mask, head_dim**-0.5)
+                grads.append(torch.autograd.grad(again, (query, key, value), upstream))
+            for label, first, second in zip(("dQ", "dK", "dV"), grads[0], grads[1], strict=True):
+                assert torch.equal(first, second), (
+                    f"heads={heads} kv_heads={kv_heads} tokens={tokens} masked={masked}: {label} is not the same "
+                    f"tensor twice, so the backward is not repeatable"
+                )
+
+
 @gpu_test_main()
 def run(_ctx):
     checks: dict[str, bool] = {}
     record_check(checks, "attention_and_gradients", test_every_layout_matches_pytorch_attention)
+    record_check(checks, "backward_is_repeatable", test_a_second_backward_returns_the_same_key_and_value_gradients)
     record_check(checks, "warm_up_covers_later_rows", test_the_warm_up_leaves_a_later_row_nothing_to_compile)
     return {"checks": checks}
 
