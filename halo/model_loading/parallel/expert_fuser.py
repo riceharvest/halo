@@ -224,14 +224,39 @@ class ExpertFuser:
         return fused_keys
 
     def _fuse_gate_up(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> torch.Tensor:
-        """The gate and up halves (resolved by position) → ``gate_up_proj [E_local, 2M, H]``."""
-        slices = []
-        for expert_idx in sorted(task.experts):
+        """The gate and up halves (resolved by position) → ``gate_up_proj [E_local, 2M, H]``.
+
+        One destination allocated up front, each half copied into place: the old
+        ``cat``-then-``stack`` wrote every element twice (cat temp, then stack copy).
+        """
+        order = sorted(task.experts)
+        first_halves = {
+            per_expert_fusion_map()[s][1]: self._read_tensor(handles, *entry)
+            for s, entry in task.experts[order[0]].items()
+        }
+        gate, up = first_halves[0], first_halves[1]
+        fused = torch.empty(
+            len(order),
+            gate.shape[0] + up.shape[0],
+            *gate.shape[1:],
+            dtype=gate.dtype,
+            device=gate.device,
+        )
+        fused[0, : gate.shape[0]].copy_(gate)
+        fused[0, gate.shape[0] :].copy_(up)
+        for row, expert_idx in enumerate(order[1:], start=1):
             by_pos = {per_expert_fusion_map()[s][1]: entry for s, entry in task.experts[expert_idx].items()}
-            gate = self._read_tensor(handles, *by_pos[0])
-            up = self._read_tensor(handles, *by_pos[1])
-            slices.append(torch.cat([gate, up], dim=0))
-        return torch.stack(slices, dim=0)
+            half_gate = self._read_tensor(handles, *by_pos[0])
+            half_up = self._read_tensor(handles, *by_pos[1])
+            if (half_gate.shape, half_up.shape) != (gate.shape, up.shape):
+                raise ValueError(
+                    f"EP lazy load: expert {expert_idx} halves {tuple(half_gate.shape)} / "
+                    f"{tuple(half_up.shape)} disagree with expert {order[0]} halves {tuple(gate.shape)} / "
+                    f"{tuple(up.shape)} — the fused bank would be ragged."
+                )
+            fused[row, : gate.shape[0]].copy_(half_gate)
+            fused[row, gate.shape[0] :].copy_(half_up)
+        return fused
 
     def _fuse_single(self, task: FusionTask, handles: dict | StreamingCheckpointReader) -> torch.Tensor:
         """The one projection of a kind (``down_proj`` or ``w2`` ``[E_local, H, M]``, a gateless ``up_proj``) stacked."""
