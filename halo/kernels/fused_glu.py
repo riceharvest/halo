@@ -378,6 +378,30 @@ def packed_gate_up_linear(x: torch.Tensor, gate_weight: torch.Tensor, up_weight:
     return _PackedGateUpLinear.apply(x, gate_weight, up_weight)
 
 
+def can_pack_gate_up(gate_proj: torch.nn.Module, up_proj: torch.nn.Module, glu_mul: object) -> bool:
+    """True when ``gate_proj`` and ``up_proj`` are plain, bias-free, hook-free ``nn.Linear`` layers with matching
+    plain-tensor weights that can share a single packed ``[gate | up]`` GEMM and in-place :meth:`GluCombine.packed`."""
+    if not (packed_glu_linear_enabled() and isinstance(glu_mul, GluCombine)):
+        return False
+    if type(gate_proj) is not torch.nn.Linear or type(up_proj) is not torch.nn.Linear:
+        return False
+    if gate_proj.bias is not None or up_proj.bias is not None:
+        return False
+    if (
+        gate_proj._forward_hooks
+        or up_proj._forward_hooks
+        or gate_proj._forward_pre_hooks
+        or up_proj._forward_pre_hooks
+    ):
+        return False
+    gate_w, up_w = gate_proj.weight, up_proj.weight
+    if not gate_w.is_cuda:
+        return False
+    if type(gate_w.data) is not torch.Tensor or type(up_w.data) is not torch.Tensor:
+        return False
+    return gate_w.shape == up_w.shape and gate_w.device == up_w.device
+
+
 @dataclass(frozen=True)
 class GluCombine:
     """``alpha`` and ``limit`` are runtime kernel arguments and the rest ``tl.constexpr``, so every layer with one
