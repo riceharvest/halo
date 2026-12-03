@@ -33,11 +33,17 @@ class LaunchConfig(NamedTuple):
     stages: int
 
 
-# One forward program holds ``CHUNKS`` fp32 accumulators of ``rows x rows / CHUNKS``: 128 KiB at ``rows=64``, which is
-# tensor memory on SM10 and half of a register file anywhere else, hence the narrower default. Chosen by that budget,
-# not by a measurement; a sweep at Gemma 4's shapes is what these tiles still owe.
-LAUNCH_CONFIGS = {10: LaunchConfig(32, 32, 4, 1)}
+# One forward program holds ``CHUNKS`` fp32 accumulators of ``rows x chunk``:
+# - Hopper (SM90, 228 KiB SMEM, no TMEM limit): ``BM=64`` enables ``wgmma`` with 2-stage pipelining and 8 warps
+#   (128 accumulator regs/thread in both forward ``64x64`` and backward ``64x32``).
+# - Blackwell (SM100+, 227 KiB SMEM, 512-col TMEM limit): ``(32, 32, 4, 1)`` stays within 512 TMEM columns in backward.
+# - Ampere / default (99 KiB SMEM): ``(32, 32, 4, 1)`` keeps per-warp tile work high on 32x16 backward tiles.
+LAUNCH_CONFIGS = {
+    9: LaunchConfig(64, 64, 8, 2),
+    10: LaunchConfig(32, 32, 4, 1),
+}
 DEFAULT_LAUNCH_CONFIG = LaunchConfig(32, 32, 4, 1)
+_LOG2_E = 1.4426950408889634
 
 # (dtype, device, head dim, chunk, group, rows, keys, warps, stages, masked) of every binary compiled or warmed.
 _compiled_variants: set[tuple] = set()
@@ -170,7 +176,7 @@ def _forward_kernel(
     running_sum = tl.zeros((BM,), tl.float32)
     # A causal call stops at its own last row (program-id arithmetic, so one binary covers every row length); a masked
     # one takes the mask's word for which keys each query sees, padded rows included.
-    end = n_tokens if HAS_MASK else (block + 1) * BM
+    end = n_tokens if HAS_MASK else tl.minimum((block + 1) * BM, n_tokens)
     for start in range(0, end, BN):
         keys = start + tile_keys
         in_keys = keys < n_tokens
@@ -190,8 +196,8 @@ def _forward_kernel(
             scores = tl.dot(query, tl.trans(key), scores, input_precision="ieee")
         scaled = scores * scale
         new_max = tl.maximum(running_max, tl.max(tl.where(allowed, scaled, -1.0e30), 1))
-        decay = tl.exp(running_max - new_max)
-        probabilities = tl.where(allowed, tl.exp(scaled - new_max[:, None]), 0.0)
+        decay = tl.exp2(running_max - new_max)
+        probabilities = tl.where(allowed, tl.exp2(scaled - new_max[:, None]), 0.0)
         running_sum = running_sum * decay + tl.sum(probabilities, 1)
         weights = probabilities.to(V.dtype.element_ty)
         for chunk in tl.static_range(0, N_CHUNKS):
@@ -222,10 +228,10 @@ def _forward_kernel(
             (output / normalizer[:, None]).to(O.dtype.element_ty),
             mask=in_rows[:, None],
         )
-    # A query that sees no key keeps a logsumexp no score reaches, so the backward's probabilities there are zero.
+    # A query that sees no key keeps a log2-sum-exp no score reaches, so the backward's probabilities there are zero.
     tl.store(
         LSE + (batch * tl.num_programs(1) + head) * n_tokens + rows,
-        tl.where(running_sum > 0, running_max + tl.log(normalizer), -1.0e30),
+        tl.where(running_sum > 0, running_max + tl.log2(normalizer), -1.0e30),
         mask=in_rows,
     )
 
@@ -242,6 +248,7 @@ def _backward_query_kernel(
     DQ,
     DELTA,
     scale,
+    qk_scale,
     n_tokens,
     qsb,
     qsh,
@@ -302,7 +309,7 @@ def _backward_query_kernel(
         )
         delta += tl.sum(output.to(tl.float32) * grad_output.to(tl.float32), 1)
     tl.store(DELTA + (batch * tl.num_programs(1) + head) * n_tokens + rows, delta, mask=in_rows)
-    end = n_tokens if HAS_MASK else (block + 1) * BM
+    end = n_tokens if HAS_MASK else tl.minimum((block + 1) * BM, n_tokens)
     for start in range(0, end, BN):
         keys = start + tile_keys
         in_keys = keys < n_tokens
@@ -325,20 +332,19 @@ def _backward_query_kernel(
             )
             scores = tl.dot(query, tl.trans(key), scores, input_precision="ieee")
             grad_probabilities = tl.dot(grad_output, tl.trans(value), grad_probabilities, input_precision="ieee")
-        probabilities = tl.where(allowed, tl.exp(scores * scale - lse[:, None]), 0.0)
-        grad_scores = probabilities * (grad_probabilities - delta[:, None]) * scale
+        probabilities = tl.where(allowed, tl.exp2(scores * qk_scale - lse[:, None]), 0.0)
+        grad_scores_input = (probabilities * (grad_probabilities - delta[:, None]) * scale).to(K.dtype.element_ty)
         for chunk in tl.static_range(0, N_CHUNKS):
             dims = chunk * CHUNK + lane
             key = tl.load(k_base + keys[:, None] * kss + dims[None, :], mask=in_keys[:, None], other=0.0)
-            grad_scores_input = grad_scores.to(key.dtype)
             if chunk == 0:
-                grad_query0 += tl.dot(grad_scores_input, key, input_precision="ieee")
+                grad_query0 = tl.dot(grad_scores_input, key, grad_query0, input_precision="ieee")
             elif chunk == 1:
-                grad_query1 += tl.dot(grad_scores_input, key, input_precision="ieee")
+                grad_query1 = tl.dot(grad_scores_input, key, grad_query1, input_precision="ieee")
             elif chunk == 2:
-                grad_query2 += tl.dot(grad_scores_input, key, input_precision="ieee")
+                grad_query2 = tl.dot(grad_scores_input, key, grad_query2, input_precision="ieee")
             else:
-                grad_query3 += tl.dot(grad_scores_input, key, input_precision="ieee")
+                grad_query3 = tl.dot(grad_scores_input, key, grad_query3, input_precision="ieee")
     for chunk in tl.static_range(0, N_CHUNKS):
         if chunk == 0:
             grad_query = grad_query0
@@ -368,6 +374,7 @@ def _backward_key_value_kernel(
     DK,
     DV,
     scale,
+    qk_scale,
     n_tokens,
     qsb,
     qsh,
@@ -448,7 +455,7 @@ def _backward_key_value_kernel(
                 grad_output = tl.load(do_base + rows[:, None] * dos + dims[None, :], mask=in_rows[:, None], other=0.0)
                 scores = tl.dot(query, tl.trans(key), scores, input_precision="ieee")
                 grad_probabilities = tl.dot(grad_output, tl.trans(value), grad_probabilities, input_precision="ieee")
-            probabilities = tl.where(allowed, tl.exp(scores * scale - lse[:, None]), 0.0)
+            probabilities = tl.where(allowed, tl.exp2(scores * qk_scale - lse[:, None]), 0.0)
             grad_scores = (probabilities * (grad_probabilities - delta[:, None]) * scale).to(Q.dtype.element_ty)
             weights = probabilities.to(DO.dtype.element_ty)
             for chunk in tl.static_range(0, N_CHUNKS):
@@ -456,17 +463,17 @@ def _backward_key_value_kernel(
                 query = tl.load(q_base + rows[:, None] * qss + dims[None, :], mask=in_rows[:, None], other=0.0)
                 grad_output = tl.load(do_base + rows[:, None] * dos + dims[None, :], mask=in_rows[:, None], other=0.0)
                 if chunk == 0:
-                    grad_key0 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
-                    grad_value0 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                    grad_key0 = tl.dot(tl.trans(grad_scores), query, grad_key0, input_precision="ieee")
+                    grad_value0 = tl.dot(tl.trans(weights), grad_output, grad_value0, input_precision="ieee")
                 elif chunk == 1:
-                    grad_key1 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
-                    grad_value1 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                    grad_key1 = tl.dot(tl.trans(grad_scores), query, grad_key1, input_precision="ieee")
+                    grad_value1 = tl.dot(tl.trans(weights), grad_output, grad_value1, input_precision="ieee")
                 elif chunk == 2:
-                    grad_key2 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
-                    grad_value2 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                    grad_key2 = tl.dot(tl.trans(grad_scores), query, grad_key2, input_precision="ieee")
+                    grad_value2 = tl.dot(tl.trans(weights), grad_output, grad_value2, input_precision="ieee")
                 else:
-                    grad_key3 += tl.dot(tl.trans(grad_scores), query, input_precision="ieee")
-                    grad_value3 += tl.dot(tl.trans(weights), grad_output, input_precision="ieee")
+                    grad_key3 = tl.dot(tl.trans(grad_scores), query, grad_key3, input_precision="ieee")
+                    grad_value3 = tl.dot(tl.trans(weights), grad_output, grad_value3, input_precision="ieee")
     for chunk in tl.static_range(0, N_CHUNKS):
         if chunk == 0:
             grad_key, grad_value = grad_key0, grad_value0
@@ -546,7 +553,7 @@ class _WideHeadCausalAttention(torch.autograd.Function):
                 lse,
                 # Never dereferenced on a causal call.
                 attention_mask if masked else lse,
-                scale,
+                scale * _LOG2_E,
                 tokens,
                 *query.stride()[:3],
                 *key.stride()[:3],
@@ -586,8 +593,9 @@ class _WideHeadCausalAttention(torch.autograd.Function):
         masked = attention_mask is not None
         mask_strides = (attention_mask.stride(0), attention_mask.stride(2)) if masked else (0, 0)
         if tokens:
+            qk_scale = ctx.scale * _LOG2_E
             # The key pass reads ``delta``, so the query pass runs first.
-            _backward_query_kernel[(triton.cdiv(tokens, config.rows), heads, batch)](
+            _backward_query_kernel[(triton.cdiv(tokens, tile.rows), heads, batch)](
                 query,
                 key,
                 value,
@@ -598,6 +606,7 @@ class _WideHeadCausalAttention(torch.autograd.Function):
                 grad_query,
                 delta,
                 ctx.scale,
+                qk_scale,
                 tokens,
                 *query.stride()[:3],
                 *key.stride()[:3],
@@ -630,6 +639,7 @@ class _WideHeadCausalAttention(torch.autograd.Function):
                 grad_key,
                 grad_value,
                 ctx.scale,
+                qk_scale,
                 tokens,
                 *query.stride()[:3],
                 *key.stride()[:3],
