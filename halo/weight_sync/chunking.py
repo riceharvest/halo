@@ -1,7 +1,7 @@
 """How the streamed weight sync cuts its chunks. Snapshots stay off pinned host memory, as a chunk that transits the
 host is copied out and back over PCIe, and those two copies would set the rate instead of the fabric."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -13,6 +13,82 @@ from halo.weight_sync.transport.packed_broadcast import PACKED_BUFFER_BYTES
 # engine is told the same size at /init_weight_transfer_engine, so a chunk above it would carry a buffer the engine
 # never declared. One knob moves both (``HALO_WEIGHT_SYNC_CHUNK_MB``).
 WEIGHT_SYNC_CHUNK_BYTES = PACKED_BUFFER_BYTES
+
+
+#: The chunking policies :func:`plan_chunks` knows. ``greedy`` is what the streaming push does today; the other two
+#: exist to measure what reordering would buy, since the wire order is the plan's identity.
+CHUNK_POLICIES: tuple[str, ...] = ("greedy", "contiguous-optimal", "sorted-desc")
+
+
+def plan_chunks(members: Sequence[tuple[str, int]], *, budget: int, policy: str = "greedy") -> list[list[int]]:
+    """The chunk partition of ``members`` — ``(name, nbytes)`` in wire order — under ``policy``, as index lists.
+
+    ``greedy`` is the streaming push's own rule: take members in order until the next one would pass ``budget``, so
+    the partition is contiguous and in wire order. ``contiguous-optimal`` finds the fewest contiguous chunks by
+    dynamic programming, which is the ceiling for any policy that may not reorder. ``sorted-desc`` takes the largest
+    member first and then fills greedily, which *does* reorder; the packed-wire signature is ``(dtype, shape, nbytes)``
+    per member in wire order, so a plan it produces is not one the streamed push can send.
+
+    A member larger than ``budget`` opens a chunk of its own under every policy, as :func:`chunk_is_full` allows:
+    the alternative is a plan that cannot represent a model at all.
+    """
+    if policy not in CHUNK_POLICIES:
+        raise ValueError(f"unknown chunk policy {policy!r}; expected one of {list(CHUNK_POLICIES)}")
+    sizes = [nbytes for _, nbytes in members]
+    if not sizes:
+        return []
+    if policy == "greedy":
+        order = list(range(len(sizes)))
+        return _fill_in_order(order, sizes, budget)
+    if policy == "sorted-desc":
+        order = sorted(range(len(sizes)), key=lambda index: (-sizes[index], index))
+        return _fill_in_order(order, sizes, budget)
+    return _contiguous_optimal(sizes, budget)
+
+
+def _fill_in_order(order: Sequence[int], sizes: Sequence[int], budget: int) -> list[list[int]]:
+    """``order`` cut where the next member would pass ``budget``, one chunk per oversized member on its own."""
+    chunks: list[list[int]] = []
+    current: list[int] = []
+    buffered = 0
+    for index in order:
+        size = sizes[index]
+        if current and buffered + size > budget:
+            chunks.append(current)
+            current, buffered = [], 0
+        current.append(index)
+        buffered += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _contiguous_optimal(sizes: Sequence[int], budget: int) -> list[list[int]]:
+    """Fewest contiguous chunks by dynamic programming: ``best[i]`` is the cheapest partition of ``sizes[:i]``."""
+    count = len(sizes)
+    best = [0] + [count + 1] * count
+    cut = [0] * (count + 1)
+    for end in range(1, count + 1):
+        buffered = 0
+        for start in range(end - 1, -1, -1):
+            buffered += sizes[start]
+            if buffered > budget and start < end - 1:
+                break
+            if best[start] + 1 < best[end]:
+                best[end] = best[start] + 1
+                cut[end] = start
+    chunks: list[list[int]] = []
+    end = count
+    while end > 0:
+        start = cut[end]
+        chunks.append(list(range(start, end)))
+        end = start
+    return chunks[::-1]
+
+
+def chunk_fill_ratios(members: Sequence[tuple[str, int]], chunks: Sequence[Sequence[int]], budget: int) -> list[float]:
+    """Each chunk's bytes as a fraction of ``budget``; the tail a greedy partition leaves is what it wastes."""
+    return [sum(members[index][1] for index in chunk) / budget for chunk in chunks]
 
 
 def chunk_is_full(buffered_bytes: int, nbytes: int, budget: int) -> bool:
