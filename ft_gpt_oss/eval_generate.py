@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""Generation harness for the `ft-gpt-oss` execution-verified bank.
+
+:mod:`ft_gpt_oss.eval_verifier` grades an answer; this drives a model to produce one. It
+serves the pinned vLLM image's engine, asks every task in the bank once per seed with no
+completion cap, and hands each reply to the verifier's own ``grade_response`` unchanged, so
+the only thing that varies between a base run and an adapter run is the weights.
+
+Facts the harness holds to, each of which a model comparison dies without:
+
+- **No ``max_tokens``.** The field is omitted, so the server answers with the room its
+  ``--max-model-len`` leaves after the prompt. A cap turns a long reasoning turn into a
+  truncated answer that scores zero for the harness's reasons rather than for the model's,
+  and it hides the length distribution a training run is supposed to move.
+- **32,768 context**, asserted against the server's own ``/v1/models`` reply rather than
+  assumed, so a silently shortened window fails the run instead of the model.
+- **gpt-oss harmony parsing from the image's plugin**, not a regex here. The image serves
+  gpt-oss with vLLM's harmony pipeline off, so the CoT stays in the text; the
+  ``openai_gptoss`` reasoning-parser plugin registered from ``/opt/gpt_oss_reasoning_parser.py``
+  splits it, and this harness reads the answer out of ``content``. A reply whose answer never
+  reached the final channel is recorded as such and scores what the bank scores it.
+- **Decode settings from the checkpoint's ``generation_config.json``**, with temperature
+  pinned to the verifier's own contract (``0``). ``top_p``/``top_k`` default to the file's
+  values; the resolved set is written into ``graded.json`` so a number is reproducible.
+- **Reasoning effort at the model's highest level** (``high``), passed as the harmony
+  template's ``reasoning_effort``.
+
+Modes::
+
+    # start the engine here, run the bank, write responses.jsonl + graded.json
+    python -m ft_gpt_oss.eval_generate --serve --model unsloth/gpt-oss-20b-BF16 \\
+        --out /outputs/evals/ft-gpt-oss-day4/base
+    # the same against a LoRA adapter the image is told about by name
+    python -m ft_gpt_oss.eval_generate --serve --lora-name stage1 \\
+        --lora-path /outputs/checkpoints/.../checkpoint-14 --out /outputs/evals/.../stage1
+    # score an already-running OpenAI-compatible server (and what the CPU test drives)
+    python -m ft_gpt_oss.eval_generate --base-url http://127.0.0.1:8000/v1 --out /tmp/run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from huggingface_hub import hf_hub_download
+
+from ft_gpt_oss.decontam import (
+    MAX_NGRAM_OVERLAP,
+    NGRAM_SIZE,
+    check_overlap,
+    ngram_overlap,
+    ngrams,
+    normalise,
+    row_text,
+    row_urls,
+    task_text,
+    task_urls,
+)
+from ft_gpt_oss.eval_verifier import (
+    DEFAULT_SEEDS,
+    SOLVER_SYSTEM,
+    Receipt,
+    TaskResult,
+    grade_response,
+    load_tasks,
+)
+
+#: The serving image the track pins; the engine inside it is the one the docs cover.
+VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
+#: The image's gpt-oss plugins: it serves the family with vLLM's harmony pipeline off.
+REASONING_PARSER_PLUGIN = "/opt/gpt_oss_reasoning_parser.py"
+REASONING_PARSER = "openai_gptoss"
+#: The window the run holds the server to.
+CONTEXT_WINDOW = 32768
+#: ``reasoning_effort`` the harmony template reads; ``high`` is gpt-oss's highest level.
+REASONING_EFFORT = "high"
+#: The pair Halo's gpt-oss-20b recipes train, and the adapter's own ``base_model_name_or_path``.
+DEFAULT_MODEL = "unsloth/gpt-oss-20b-BF16"
+#: The alias the base weights are served under, whatever the checkpoint's hub id is.
+SERVED_MODEL_NAME = "gpt-oss-20b"
+DEFAULT_PORT = 8000
+DEFAULT_TIMEOUT_S = 1800
+DEFAULT_GPU_MEMORY_UTILIZATION = 0.90
+
+
+def serve_command(
+    model: str = DEFAULT_MODEL,
+    *,
+    port: int = DEFAULT_PORT,
+    context_window: int = CONTEXT_WINDOW,
+    lora_name: str | None = None,
+    lora_path: str | None = None,
+    max_lora_rank: int = 16,
+    gpu_memory_utilization: float = DEFAULT_GPU_MEMORY_UTILIZATION,
+    chat_template: str | None = None,
+    reasoning_parser_plugin: str = REASONING_PARSER_PLUGIN,
+) -> list[str]:
+    """The argv that serves ``model`` (and optionally one adapter) from the pinned image.
+
+    The reasoning-parser plugin is not optional: without it the server cannot separate an
+    answer from its chain of thought, and every reply would be graded as the whole turn.
+    """
+    if bool(lora_name) != bool(lora_path):
+        raise ValueError("an adapter needs both --lora-name and --lora-path, or neither")
+    argv = [
+        "vllm",
+        "serve",
+        model,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--served-model-name",
+        SERVED_MODEL_NAME,
+        "--max-model-len",
+        str(context_window),
+        "--gpu-memory-utilization",
+        str(gpu_memory_utilization),
+        "--reasoning-parser-plugin",
+        reasoning_parser_plugin,
+        "--reasoning-parser",
+        REASONING_PARSER,
+    ]
+    if chat_template:
+        argv += ["--chat-template", chat_template]
+    if lora_name and lora_path:
+        argv += [
+            "--enable-lora",
+            "--max-lora-rank",
+            str(max_lora_rank),
+            "--lora-modules",
+            f"{lora_name}={lora_path}",
+        ]
+    return argv
+
+
+def load_generation_config(model: str, *, revision: str | None = None) -> dict[str, Any]:
+    """The checkpoint's ``generation_config.json``, from a local path or the Hub.
+
+    Missing is an error rather than a quiet default: the file is where gpt-oss's stop
+    markers and decode settings live, so a run that could not read it did not run the
+    settings it claims to.
+    """
+    local = Path(model) / "generation_config.json"
+    if local.is_file():
+        return json.loads(local.read_text(encoding="utf-8"))
+    path = hf_hub_download(model, "generation_config.json", revision=revision)
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def resolve_sampling(
+    generation_config: dict[str, Any] | None,
+    *,
+    temperature: float = 0.0,
+    top_p: float | None = None,
+    top_k: int | None = None,
+) -> dict[str, Any]:
+    """The decode settings a request carries: the caller's, then the checkpoint's.
+
+    ``temperature`` is the verifier's own contract (greedy), so it is never taken from the
+    file; a checkpoint shipping ``temperature: 1.0`` would otherwise make a pass@1 a sample.
+    """
+    config = generation_config or {}
+    return {
+        "temperature": float(temperature),
+        "top_p": float(top_p if top_p is not None else config.get("top_p", 1.0)),
+        "top_k": int(top_k if top_k is not None else config.get("top_k", -1)),
+        "source": "generation_config.json" if config else "defaults",
+    }
+
+
+def messages_for(task: dict[str, Any]) -> list[dict[str, str]]:
+    """The two turns a task is asked under, matching the verifier's endpoint mode."""
+    return [
+        {"role": "system", "content": SOLVER_SYSTEM},
+        {"role": "user", "content": str(task["prompt"])},
+    ]
+
+
+def chat_body(
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    sampling: dict[str, Any],
+    seed: int,
+    reasoning_effort: str = REASONING_EFFORT,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """One chat-completions body. ``max_tokens`` is omitted unless the caller pins it."""
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": sampling["temperature"],
+        "top_p": sampling["top_p"],
+        "seed": seed,
+        "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+    }
+    if sampling.get("top_k") not in (None, -1):
+        body["top_k"] = sampling["top_k"]
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    return body
+
+
+def post_chat(base_url: str, body: dict[str, Any], *, timeout_s: float = 1800) -> dict[str, Any]:
+    """POST ``body`` to ``{base_url}/chat/completions`` and return the parsed reply."""
+    request = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310 - operator's own endpoint
+        return json.loads(response.read().decode())
+
+
+def get_models(base_url: str, *, timeout_s: float = 30) -> dict[str, Any]:
+    """``GET {base_url}/models``, for the readiness and window checks."""
+    request = urllib.request.Request(base_url.rstrip("/") + "/models", method="GET")
+    with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310 - operator's own endpoint
+        return json.loads(response.read().decode())
+
+
+def read_reply(payload: dict[str, Any]) -> dict[str, Any]:
+    """The answer, the CoT and the stop reason out of one completion.
+
+    ``content`` is what the reasoning parser left once it split the analysis channel out, so
+    an empty ``content`` beside a non-empty ``reasoning_content`` is a reply that never
+    reached its final channel — recorded, not repaired.
+    """
+    choices = payload.get("choices") or [{}]
+    choice = choices[0] or {}
+    message = choice.get("message") or {}
+    usage = payload.get("usage") or {}
+    content = message.get("content")
+    reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+    return {
+        "content": content if isinstance(content, str) else "",
+        "reasoning": reasoning if isinstance(reasoning, str) else "",
+        "finish_reason": choice.get("finish_reason") or "",
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or 0),
+    }
+
+
+def wait_until_ready(
+    base_url: str,
+    *,
+    model: str = SERVED_MODEL_NAME,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    poll_s: float = 2.0,
+    require_models: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Poll ``/models`` until the served names appear, and return the entry that matches.
+
+    A named adapter that the server does not list is an adapter-name mismatch, so the run
+    stops here rather than scoring fifty tasks against the base weights.
+    """
+    started = time.time()
+    last: Exception | None = None
+    while time.time() - started < timeout_s:
+        try:
+            listed = get_models(base_url).get("data") or []
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last = exc
+            time.sleep(poll_s)
+            continue
+        names = {str(entry.get("id")) for entry in listed}
+        missing = [name for name in (model, *require_models) if name not in names]
+        if missing:
+            last = RuntimeError(f"server lists {sorted(names)}, missing {missing}")
+            time.sleep(poll_s)
+            continue
+        for entry in listed:
+            if str(entry.get("id")) == model:
+                return entry
+        return {"id": model}
+    raise TimeoutError(f"server at {base_url} not ready after {timeout_s:.0f}s: {last}")
+
+
+@dataclass
+class Server:
+    """A launched engine: the process, its log, and the base URL it answers on."""
+
+    process: subprocess.Popen[bytes]
+    base_url: str
+    log_path: Path
+    argv: list[str]
+
+    def stop(self) -> int:
+        """Terminate the engine and wait for it, returning its exit status."""
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=60)
+        return int(self.process.returncode or 0)
+
+
+def start_server(
+    argv: Sequence[str],
+    *,
+    base_url: str,
+    log_path: Path,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    require_models: Sequence[str] = (),
+) -> Server:
+    """Run ``argv`` in the background, wait for its endpoint, and hand back the handle."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = log_path.open("wb")
+    process = subprocess.Popen(list(argv), stdout=handle, stderr=subprocess.STDOUT)
+    try:
+        wait_until_ready(base_url, timeout_s=timeout_s, require_models=require_models)
+    except Exception:
+        process.terminate()
+        raise
+    return Server(process=process, base_url=base_url, log_path=log_path, argv=list(argv))
+
+
+def run_bank(
+    tasks: Sequence[dict[str, Any]],
+    client: Callable[[dict[str, Any], int], dict[str, Any]],
+    *,
+    model: str,
+    seeds: Sequence[int] = DEFAULT_SEEDS,
+    label: str = "",
+    timeout_s: float | None = None,
+) -> tuple[list[dict[str, Any]], Receipt]:
+    """Ask ``client`` for every task once per seed and grade each reply with the verifier."""
+    receipt = Receipt(
+        track="ft-gpt-oss",
+        mode="generated",
+        model=label or model,
+        seeds=tuple(seeds),
+        started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    )
+    replies: list[dict[str, Any]] = []
+    started = time.time()
+    for task in tasks:
+        for seed in seeds:
+            began = time.time()
+            row: dict[str, Any] = {
+                "task_id": str(task["task_id"]),
+                "seed": seed,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)),
+            }
+            try:
+                payload = client(task, seed)
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
+                row.update({"response": "", "reasoning": "", "finish_reason": "transport_error", "error": str(exc)})
+                replies.append(row)
+                receipt.results.append(
+                    TaskResult(
+                        task_id=str(task["task_id"]),
+                        seed=seed,
+                        correct=False,
+                        failure_reason="harness_error",
+                        detail=f"transport: {exc}",
+                    )
+                )
+                continue
+            reply = read_reply(payload)
+            graded = grade_response(task, reply["content"], timeout=timeout_s)
+            graded.seed = seed
+            graded.prompt_tokens = reply["prompt_tokens"]
+            graded.completion_tokens = reply["completion_tokens"]
+            row.update(
+                {
+                    "response": reply["content"],
+                    "reasoning": reply["reasoning"],
+                    "finish_reason": reply["finish_reason"],
+                    "prompt_tokens": reply["prompt_tokens"],
+                    "completion_tokens": reply["completion_tokens"],
+                    "reasoning_chars": len(reply["reasoning"]),
+                    "answer_channel": "final" if reply["content"].strip() else "missing",
+                    "duration_s": round(time.time() - began, 3),
+                    "passed": graded.correct,
+                    "failure_reason": graded.failure_reason,
+                }
+            )
+            replies.append(row)
+            receipt.results.append(graded)
+    receipt.wall_clock_s = round(time.time() - started, 1)
+    return replies, receipt
+
+
+def overlapping_task_ids(
+    train_rows: Sequence[dict[str, Any]],
+    tasks: Sequence[dict[str, Any]],
+    *,
+    ngram_size: int = NGRAM_SIZE,
+) -> set[str]:
+    """Every task a training row reaches, by the gate's own three tests.
+
+    A task is flagged when a row's normalised text equals its prompt or title, when the two
+    cite the same URL, or when they share any ``ngram_size`` run of tokens. Called only to
+    report the decontaminated number; the gate itself is :func:`ft_gpt_oss.decontam.check_overlap`.
+    """
+    row_texts = {normalise(row_text(row)) for row in train_rows if normalise(row_text(row))}
+    row_url_set: set[str] = set()
+    row_grams: set[tuple[str, ...]] = set()
+    for row in train_rows:
+        row_url_set |= row_urls(row)
+        row_grams |= ngrams(row_text(row), ngram_size)
+    flagged: set[str] = set()
+    for task in tasks:
+        fields = {normalise(str(task.get(key) or "")) for key in ("prompt", "title")} - {""}
+        if fields & row_texts:
+            flagged.add(str(task["task_id"]))
+            continue
+        if task_urls(task) & row_url_set:
+            flagged.add(str(task["task_id"]))
+            continue
+        if ngram_overlap(task_text(task), row_grams, ngram_size) > MAX_NGRAM_OVERLAP:
+            flagged.add(str(task["task_id"]))
+    return flagged
+
+
+def summarise(
+    receipt: Receipt,
+    replies: Sequence[dict[str, Any]],
+    *,
+    meta: dict[str, Any],
+    tasks: Sequence[dict[str, Any]],
+    train_rows: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """The graded receipt: pass@1, the reason histogram, token spread and the overlap gate."""
+    summary = receipt.summary()
+    tokens = [int(row.get("completion_tokens") or 0) for row in replies if row.get("response")]
+    reasons = Counter(row.get("failure_reason") or "passed" for row in replies)
+    length_capped = sum(1 for row in replies if row.get("finish_reason") == "length")
+    payload: dict[str, Any] = {
+        "meta": meta,
+        "summary": summary,
+        "pass_at_1": summary["pass_at_1"],
+        "reason_histogram": dict(sorted(reasons.items())),
+        "completion_tokens": {
+            "count": len(tokens),
+            "min": min(tokens) if tokens else None,
+            "median": statistics.median(tokens) if tokens else None,
+            "max": max(tokens) if tokens else None,
+            "total": sum(tokens),
+        },
+        "length_capped": length_capped,
+        "answered_in_final_channel": sum(1 for row in replies if row.get("answer_channel") == "final"),
+        "decontamination": None,
+        "results": [result.to_dict() for result in receipt.results],
+    }
+    if train_rows is not None:
+        report = check_overlap(train_rows, tasks)
+        # The decontaminated score drops every task a training row touches, since a shared
+        # prompt measures memorisation; it equals pass@1 while the gate is clean.
+        excluded = overlapping_task_ids(train_rows, tasks)
+        kept = [row for row in replies if row["task_id"] not in excluded]
+        payload["decontamination"] = {
+            "train_rows": report.rows,
+            **{key: value for key, value in report.to_dict().items() if key != "rows"},
+            "excluded_tasks": sorted(excluded),
+            "pass_at_1_on_remaining": round(sum(1 for row in kept if row.get("passed")) / len(kept), 4)
+            if kept
+            else None,
+            "is_the_honest_number": report.clean,
+        }
+        payload["pass_at_1_decontaminated"] = payload["decontamination"]["pass_at_1_on_remaining"]
+    return payload
+
+
+def write_outputs(
+    out_dir: Path,
+    replies: Sequence[dict[str, Any]],
+    graded: dict[str, Any],
+) -> tuple[Path, Path]:
+    """Write ``responses.jsonl`` and ``graded.json`` under ``out_dir``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    responses = out_dir / "responses.jsonl"
+    responses.write_text("".join(json.dumps(row) + "\n" for row in replies), encoding="utf-8")
+    payload = out_dir / "graded.json"
+    payload.write_text(json.dumps(graded, indent=2) + "\n", encoding="utf-8")
+    return responses, payload
+
+
+def check_window(entry: dict[str, Any], *, context_window: int) -> None:
+    """Fail loud when the server window is not the one this run reports."""
+    observed = entry.get("max_model_len")
+    if observed is not None and int(observed) != context_window:
+        raise RuntimeError(f"server window is {observed}, the run reports {context_window}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Serve, generate, grade, and write the two artefacts."""
+    parser = argparse.ArgumentParser(prog="python -m ft_gpt_oss.eval_generate", description=__doc__.splitlines()[0])
+    parser.add_argument("--serve", action="store_true", help="launch the engine here instead of using --base-url")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL (with /v1)")
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL, help="checkpoint to serve, and to read generation_config.json from"
+    )
+    parser.add_argument("--revision", default=None, help="revision of --model on the Hub")
+    parser.add_argument("--lora-name", default=None, help="served adapter name")
+    parser.add_argument("--lora-path", default=None, help="local adapter directory")
+    parser.add_argument("--max-lora-rank", type=int, default=16, help="the adapter's r")
+    parser.add_argument("--chat-template", default=None, help="override the served chat template")
+    parser.add_argument("--context-window", type=int, default=CONTEXT_WINDOW)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
+    parser.add_argument("--reasoning-effort", default=REASONING_EFFORT)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=None)
+    parser.add_argument("--top-k", type=int, default=None)
+    parser.add_argument("--max-tokens", type=int, default=None, help="off by default; a cap is not a result")
+    parser.add_argument("--seeds", default=",".join(str(seed) for seed in DEFAULT_SEEDS))
+    parser.add_argument("--limit", type=int, default=None, help="first N tasks only, for a smoke run")
+    parser.add_argument("--tasks", type=Path, default=None)
+    parser.add_argument("--train-rows", type=Path, default=None, help="training JSONL, for the overlap gate")
+    parser.add_argument("--out", type=Path, required=True, help="directory for responses.jsonl and graded.json")
+    parser.add_argument("--label", default="", help="name written into graded.json (base, stage1, ...)")
+    parser.add_argument("--server-log", type=Path, default=None)
+    parser.add_argument("--server-timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--timeout", type=float, default=None, help="per-task grading budget, seconds")
+    parser.add_argument("--dry-run", action="store_true", help="print the server argv and the first body, then stop")
+    parser.add_argument("--no-generation-config", action="store_true", help="use built-in decode defaults")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    tasks = load_tasks(args.tasks) if args.tasks else load_tasks()
+    tasks = tasks[: args.limit] if args.limit else tasks
+    seeds = tuple(int(part) for part in args.seeds.split(",") if part.strip())
+    generation_config = {} if args.no_generation_config else load_generation_config(args.model, revision=args.revision)
+    sampling = resolve_sampling(generation_config, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
+    served = args.lora_name or SERVED_MODEL_NAME
+    base_url = args.base_url or f"http://127.0.0.1:{args.port}/v1"
+
+    if args.dry_run:
+        if args.serve:
+            print(  # noqa: T201 - CLI output is the interface
+                json.dumps(
+                    serve_command(
+                        args.model,
+                        port=args.port,
+                        context_window=args.context_window,
+                        lora_name=args.lora_name,
+                        lora_path=args.lora_path,
+                        max_lora_rank=args.max_lora_rank,
+                        gpu_memory_utilization=args.gpu_memory_utilization,
+                        chat_template=args.chat_template,
+                    )
+                )
+            )
+        print(  # noqa: T201 - CLI output is the interface
+            json.dumps(
+                chat_body(
+                    served,
+                    messages_for(tasks[0]),
+                    sampling=sampling,
+                    seed=seeds[0],
+                    reasoning_effort=args.reasoning_effort,
+                    max_tokens=args.max_tokens,
+                ),
+                indent=2,
+            )
+        )
+        return 0
+    if not args.serve and not args.base_url:
+        parser.error("one of --serve or --base-url is required")
+
+    server: Server | None = None
+    entry: dict[str, Any] = {}
+    try:
+        if args.serve:
+            server = start_server(
+                serve_command(
+                    args.model,
+                    port=args.port,
+                    context_window=args.context_window,
+                    lora_name=args.lora_name,
+                    lora_path=args.lora_path,
+                    max_lora_rank=args.max_lora_rank,
+                    gpu_memory_utilization=args.gpu_memory_utilization,
+                    chat_template=args.chat_template,
+                ),
+                base_url=base_url,
+                log_path=args.server_log or (args.out / "server.log"),
+                timeout_s=args.server_timeout_s,
+                require_models=tuple(name for name in (args.lora_name,) if name),
+            )
+        entry = get_models(base_url).get("data") or [{}]
+        entry = next((item for item in entry if item.get("id") == SERVED_MODEL_NAME), entry[0] if entry else {})
+        check_window(entry, context_window=args.context_window)
+        print(  # noqa: T201 - CLI output is the interface
+            json.dumps({"serving": served, "window": entry.get("max_model_len"), "decode": sampling})
+        )
+        replies, receipt = run_bank(
+            tasks,
+            lambda task, seed: post_chat(
+                base_url,
+                chat_body(
+                    served,
+                    messages_for(task),
+                    sampling=sampling,
+                    seed=seed,
+                    reasoning_effort=args.reasoning_effort,
+                    max_tokens=args.max_tokens,
+                ),
+                timeout_s=args.server_timeout_s,
+            ),
+            model=served,
+            seeds=seeds,
+            label=args.label,
+            timeout_s=args.timeout,
+        )
+    finally:
+        if server is not None:
+            print(f"server exit {server.stop()}")  # noqa: T201 - CLI output is the interface
+
+    train_rows = None
+    if args.train_rows is not None:
+        train_rows = [
+            json.loads(line) for line in args.train_rows.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+    meta = {
+        "track": "ft-gpt-oss",
+        "label": args.label or served,
+        "image": VLLM_IMAGE,
+        "base_model": args.model,
+        "revision": args.revision,
+        "adapter": args.lora_path,
+        "adapter_name": args.lora_name,
+        "served_model": served,
+        "base_url": base_url,
+        "chat_template": args.chat_template or "the checkpoint's own",
+        "context_window": args.context_window,
+        "model_window_reported": entry.get("max_model_len"),
+        "reasoning_effort": args.reasoning_effort,
+        "reasoning_parser": f"{REASONING_PARSER} ({REASONING_PARSER_PLUGIN})",
+        "decode": sampling,
+        "generation_config": generation_config,
+        "max_tokens": args.max_tokens,
+        "seeds": list(seeds),
+        "tasks": len(tasks),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "host": sys.platform,
+    }
+    graded = summarise(receipt, replies, meta=meta, tasks=tasks, train_rows=train_rows)
+    responses_path, graded_path = write_outputs(args.out, replies, graded)
+    print(  # noqa: T201 - CLI output is the interface
+        json.dumps(
+            {
+                "pass_at_1": graded["pass_at_1"],
+                "pass_at_1_decontaminated": graded.get("pass_at_1_decontaminated"),
+                "reason_histogram": graded["reason_histogram"],
+                "completion_tokens": graded["completion_tokens"],
+                "length_capped": graded["length_capped"],
+                "answered_in_final_channel": graded["answered_in_final_channel"],
+                "responses": str(responses_path),
+                "graded": str(graded_path),
+            },
+            indent=2,
+        )
+    )
+    return 0 if graded["summary"]["runs"] else 1
+
+
+__all__ = [
+    "CONTEXT_WINDOW",
+    "DEFAULT_MODEL",
+    "REASONING_EFFORT",
+    "VLLM_IMAGE",
+    "Server",
+    "chat_body",
+    "check_window",
+    "load_generation_config",
+    "main",
+    "messages_for",
+    "read_reply",
+    "resolve_sampling",
+    "run_bank",
+    "serve_command",
+    "start_server",
+    "summarise",
+    "wait_until_ready",
+    "write_outputs",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
