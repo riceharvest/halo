@@ -154,13 +154,22 @@ def test_the_head_transform_is_the_multiplier_then_the_cap():
     )
 
 
-def test_liger_keeps_the_forward_eager_and_fuses_the_loss_alone():
-    """Upstream's applier would swap the centered norms, the rotary, the SwiGLU and the tower's LayerNorm, which no GPU
-    row has compared with the eager forward: the family's own spec claims both spellings and declares none of them."""
+def test_liger_fuses_both_norm_roles_rotary_dense_mlp_and_loss():
+    """Upstream's applier would swap the centered norms, the rotary, the SwiGLU and the tower's LayerNorm, and its `1 +
+    w` swap is not this family's arithmetic. The family's own spec claims both spellings and takes the norms itself:
+    the four decoder-layer `1 + w` norms through Liger's kernel at `offset=1.0` in the Gemma casting mode, the
+    weightless ones through torch's fused kernel, plus fused rotary, dense MLP and softcapped loss."""
     applier = liger_applier("muse_glimmer")
     assert isinstance(applier, LigerApplier) and applier.upstream is None
     assert liger_applier("muse_glimmer_text") is applier
-    assert applier.defaults == {"rope": False, "cross_entropy": True, "model": None}
+    assert applier.defaults == {
+        "rope": True,
+        "cross_entropy": False,
+        "fused_linear_cross_entropy": True,
+        "rms_norm": True,
+        "swiglu": True,
+        "model": None,
+    }
 
 
 # --- Context parallelism ---------------------------------------------------------------------------------------------

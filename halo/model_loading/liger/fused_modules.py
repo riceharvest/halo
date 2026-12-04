@@ -12,7 +12,11 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
-from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_glu import (
+    can_pack_gate_up,
+    packed_gate_up_linear,
+    resolve_fused_glu_mul,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -124,6 +128,12 @@ def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
 
+def _native_rms_norm_classes(spec: LigerFamilySpec) -> tuple[str, ...]:
+    """The classes torch's fused kernel serves: the spec's own ``native_rms_norm`` role, and ``rms_norm`` itself where
+    the family's kernel is native."""
+    return spec.native_rms_norm + (spec.rms_norm if spec.rms_norm_kernel == "native" else ())
+
+
 def _bridge_gated_norm(module: nn.Module) -> None:
     """Give a gated-norm module the ``eps`` and ``bias`` spellings ``fla``'s forward reads, or raise."""
     name = type(module).__name__
@@ -165,8 +175,14 @@ def _glu_flag_on(flags: dict) -> bool:
 
 
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
-    """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
+    """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel. When ``gate_proj`` and
+    ``up_proj`` are plain bias-free ``nn.Linear``s, packs their weights for one forward/backward GEMM and feeds the
+    result into :meth:`GluCombine.packed` in place, preserving checkpoint weight names, FSDP2, PEFT and DTensor."""
+    glu_mul = getattr(self, _GLU_MUL_ATTR)
+    if can_pack_gate_up(self.gate_proj, self.up_proj, glu_mul):
+        gate_up = packed_gate_up_linear(x, self.gate_proj.weight, self.up_proj.weight)
+        return self.down_proj(glu_mul.packed(gate_up))
+    return self.down_proj(glu_mul(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -190,16 +206,20 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
 
-    if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm):
+    if flags.get("rms_norm") and (spec.rms_norm or spec.native_rms_norm or spec.gated_rms_norm):
         for name in spec.rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
                 setattr(module, name, _rms_norm_class(original, spec))
+        for name in spec.native_rms_norm:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
+                setattr(module, name, _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode))
         for name in spec.gated_rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
-        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
+        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.native_rms_norm + spec.gated_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
@@ -232,10 +252,11 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
     """Apply the same roles to a built model, matched by class name. Every module binding survives
     ``torch.save``/``torch.load``; the fused-loss head's does not."""
     if flags.get("rms_norm"):
+        native_names = _native_rms_norm_classes(spec)
         for module in model.modules():
             name = type(module).__name__
-            if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+            if name in spec.rms_norm or name in spec.native_rms_norm:
+                if name in native_names:
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
                     _bind_forward(module, native_rms_norm_forward)
                 else:
