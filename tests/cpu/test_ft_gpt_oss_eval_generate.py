@@ -31,6 +31,7 @@ from ft_gpt_oss.eval_generate import (
     messages_for,
     overlapping_task_ids,
     read_reply,
+    regrade,
     resolve_sampling,
     run_bank,
     serve_command,
@@ -231,6 +232,25 @@ def test_a_copied_training_prompt_is_reported_beside_the_full_bank_score(tmp_pat
     graded_clean = summarise(receipt, replies, meta={}, tasks=tasks, train_rows=clean)
     assert graded_clean["pass_at_1_decontaminated"] == graded_clean["pass_at_1"] == 0.5
     assert graded_clean["decontamination"]["is_the_honest_number"] is True
+
+
+def test_a_stored_run_regrades_to_the_same_number_and_the_full_token_spread(tmp_path: Path):
+    """The replies are the record: re-grading them is a pure function, and it costs no GPU."""
+    tasks = load_tasks()[:4]
+    client = _fixture_client(tasks, load_reference_solutions())
+    replies, receipt = run_bank(tasks, client, model=SERVED_MODEL_NAME, seeds=(42,), label="fixture")
+    live = summarise(receipt, replies, meta={"served_model": SERVED_MODEL_NAME}, tasks=tasks)
+
+    again = regrade(replies, tasks=tasks, meta={"served_model": SERVED_MODEL_NAME})
+    assert again["pass_at_1"] == live["pass_at_1"] == 0.5
+    assert again["reason_histogram"] == live["reason_histogram"]
+    assert again["completion_tokens"] == live["completion_tokens"]
+    assert again["summary"]["mode"] == "regraded"
+    assert again["meta"]["served_model"] == SERVED_MODEL_NAME
+
+    # A reply naming a task the bank does not hold is refused rather than silently skipped.
+    with pytest.raises(ValueError, match="tasks the bank does not hold"):
+        regrade([{**replies[0], "task_id": "ft-gpt-oss/not-in-the-bank"}], tasks=tasks, meta={})
 
 
 def test_the_window_check_refuses_a_shortened_server():

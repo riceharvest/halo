@@ -494,6 +494,44 @@ def summarise(
     return payload
 
 
+def regrade(
+    responses: Sequence[dict[str, Any]],
+    *,
+    tasks: Sequence[dict[str, Any]],
+    meta: dict[str, Any],
+    train_rows: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Grade stored replies again, so a change to the summary costs no GPU minute.
+
+    The replies are the record — they are what the server produced, byte for byte — and the
+    grade is a pure function of them and the bank. That is why re-aggregating an existing run
+    is a re-grade of the same file rather than a new number.
+    """
+    by_id = {str(task["task_id"]): task for task in tasks}
+    unknown = sorted({str(row["task_id"]) for row in responses} - set(by_id))
+    if unknown:
+        raise ValueError(f"responses name tasks the bank does not hold: {unknown}")
+    receipt = Receipt(
+        track="ft-gpt-oss",
+        mode="regraded",
+        model=str(meta.get("served_model") or ""),
+        seeds=tuple(sorted({int(row.get("seed") or 0) for row in responses})),
+        started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    )
+    replies: list[dict[str, Any]] = []
+    started = time.time()
+    for row in responses:
+        task = by_id[str(row["task_id"])]
+        graded = grade_response(task, str(row.get("response") or ""))
+        graded.seed = int(row.get("seed") or 0)
+        graded.prompt_tokens = int(row.get("prompt_tokens") or 0)
+        graded.completion_tokens = int(row.get("completion_tokens") or 0)
+        replies.append({**row, "passed": graded.correct, "failure_reason": graded.failure_reason})
+        receipt.results.append(graded)
+    receipt.wall_clock_s = round(time.time() - started, 1)
+    return summarise(receipt, replies, meta=meta, tasks=tasks, train_rows=train_rows)
+
+
 def write_outputs(
     out_dir: Path,
     replies: Sequence[dict[str, Any]],
@@ -542,6 +580,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--train-rows", type=Path, default=None, help="training JSONL, for the overlap gate")
     parser.add_argument("--out", type=Path, required=True, help="directory for responses.jsonl and graded.json")
     parser.add_argument("--label", default="", help="name written into graded.json (base, stage1, ...)")
+    parser.add_argument("--regrade", type=Path, default=None, help="grade stored responses.jsonl again, no GPU")
+    parser.add_argument("--previous", type=Path, default=None, help="a graded.json whose meta the re-grade reuses")
     parser.add_argument("--server-log", type=Path, default=None)
     parser.add_argument("--server-timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--timeout", type=float, default=None, help="per-task grading budget, seconds")
@@ -557,6 +597,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     sampling = resolve_sampling(generation_config, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
     served = args.lora_name or SERVED_MODEL_NAME
     base_url = args.base_url or f"http://127.0.0.1:{args.port}/v1"
+
+    if args.regrade is not None:
+        responses = [
+            json.loads(line) for line in args.regrade.read_text(encoding="utf-8").splitlines() if line.strip()
+        ]
+        previous = json.loads(args.previous.read_text(encoding="utf-8")) if args.previous else {}
+        meta = dict(previous.get("meta") or {})
+        meta.update(
+            {"regraded_from": str(args.regrade), "regraded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        )
+        rows = None
+        if args.train_rows is not None:
+            rows = [
+                json.loads(line) for line in args.train_rows.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+        payload = regrade(responses, tasks=tasks, meta=meta, train_rows=rows)
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "graded.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(  # noqa: T201 - CLI output is the interface
+            json.dumps(
+                {
+                    "pass_at_1": payload["pass_at_1"],
+                    "pass_at_1_decontaminated": payload.get("pass_at_1_decontaminated"),
+                    "reason_histogram": payload["reason_histogram"],
+                    "completion_tokens": payload["completion_tokens"],
+                    "length_capped": payload["length_capped"],
+                    "graded": str(args.out / "graded.json"),
+                },
+                indent=2,
+            )
+        )
+        return 0
 
     if args.dry_run:
         if args.serve:
@@ -701,6 +773,7 @@ __all__ = [
     "main",
     "messages_for",
     "read_reply",
+    "regrade",
     "resolve_sampling",
     "run_bank",
     "serve_command",
