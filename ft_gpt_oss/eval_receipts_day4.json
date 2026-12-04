@@ -1,0 +1,192 @@
+{
+  "track": "ft-gpt-oss",
+  "what": "Base vs Stage-1 over the execution-verified bank, twice: the 32768 window of wave 1, and the checkpoint's own 131072 of wave 2. Every number here was read off a run whose artefacts are listed beside it; nothing is extrapolated and nothing is rounded up.",
+  "conditions_identical_for_both_models": {
+    "image": "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 (vLLM 0.32.0)",
+    "max_model_len": "asserted against the server's own /v1/models, never assumed",
+    "max_tokens": null,
+    "reasoning_effort": "high, through chat_template_kwargs",
+    "reasoning_parser": "openai_gptoss from /opt/gpt_oss_reasoning_parser.py",
+    "decode": {
+      "temperature": 0.0,
+      "top_p": 1.0,
+      "top_k": -1,
+      "source": "generation_config.json"
+    },
+    "seeds": [
+      42
+    ],
+    "grading": "ft_gpt_oss/eval_verifier.py, unchanged; the bank is unchanged",
+    "base_model": "unsloth/gpt-oss-20b-BF16",
+    "adapter": "checkpoints/ft-gpt-oss-sft-lora-v1/gpt-oss-20b-sft-lora-v1/checkpoint-14 (r=16, alpha=32)"
+  },
+  "wave_1_32768": {
+    "job": "6b128eaa97152a0eced96f0a",
+    "running_secs": 2412,
+    "usd": 3.35,
+    "window": 32768,
+    "tasks": 50,
+    "base": {
+      "passed": 3,
+      "pass_at_1": 0.06,
+      "length_capped": 43,
+      "answered": 7,
+      "completion_tokens": {
+        "min": 1947,
+        "median": 32296,
+        "max": 32399
+      }
+    },
+    "stage1": {
+      "passed": 8,
+      "pass_at_1": 0.16,
+      "length_capped": 39,
+      "answered": 11,
+      "completion_tokens": {
+        "min": 2366,
+        "median": 32291.5,
+        "max": 32408
+      }
+    },
+    "honest_label": "window-bound, not a capability number",
+    "artefacts": {
+      "bucket": "hf://buckets/dario000000/halo-runs/evals/ft-gpt-oss-day4/run-20261204-01/",
+      "dataset": "dario000000/ft-gpt-oss-evals base/, stage1/, stage1-smoke/"
+    }
+  },
+  "wave_1_32768_on_the_wave_2_subset": {
+    "note": "the same twelve tasks of eval_subset_day4.json, filtered out of wave 1's stored replies",
+    "tasks": 12,
+    "base": {
+      "passed": 2,
+      "length_capped": 10,
+      "answered": 2,
+      "completion_tokens": {
+        "min": 10276,
+        "median": 32290.5,
+        "max": 32318
+      },
+      "fenced_in_answer": 2,
+      "fenced_in_any_channel": 5
+    },
+    "stage1": {
+      "passed": 3,
+      "length_capped": 9,
+      "answered": 3,
+      "completion_tokens": {
+        "min": 2812,
+        "median": 32288.0,
+        "max": 32318
+      },
+      "fenced_in_answer": 3,
+      "fenced_in_any_channel": 5
+    }
+  },
+  "wave_2_131072": {
+    "job": "6b12a842dccc34da944d3d33",
+    "running_secs": 2280,
+    "usd": 3.17,
+    "window": 131072,
+    "reported_window": 131072,
+    "subset": {
+      "file": "ft_gpt_oss/eval_subset_day4.json",
+      "key": "sampled_12",
+      "tasks": 12
+    },
+    "engine": "one process serving both names (gpt-oss-20b and stage1), 12 concurrent turns per model",
+    "outcome": "killed by the job's 38-minute ceiling with 2 of 12 Base and 4 of 12 Stage-1 replies complete; the completed replies are the record and the pass rates below are over them",
+    "base_completed": {
+      "tasks": 2,
+      "passed": 2,
+      "completion_tokens": {
+        "min": 8637,
+        "median": 52277.5,
+        "max": 95918
+      },
+      "durations_s": [
+        99.0,
+        1637.9
+      ],
+      "fenced_in_answer": 2,
+      "length_capped": 0
+    },
+    "stage1_completed": {
+      "tasks": 4,
+      "passed": 4,
+      "completion_tokens": {
+        "min": 8797,
+        "median": 31788.5,
+        "max": 66322
+      },
+      "durations_s": [
+        100.9,
+        118.7,
+        731.9,
+        977.1
+      ],
+      "fenced_in_answer": 4,
+      "length_capped": 0
+    },
+    "decontamination": {
+      "exact": 0,
+      "url": 0,
+      "ngram": 0,
+      "max_ngram_overlap": 0.0,
+      "clean": true,
+      "pass_at_1_decontaminated": 1.0
+    },
+    "artefacts": {
+      "bucket": "hf://buckets/dario000000/halo-runs/evals/ft-gpt-oss-day4/run-20261204-w2/run/{base,stage1}/",
+      "dataset": "dario000000/ft-gpt-oss-evals day4-w2/base, day4-w2/stage1",
+      "kit": "hf://buckets/dario000000/halo-runs/evals/ft-gpt-oss-day4/run-20261204-w2/kit/ft_gpt_oss-kit.tar.gz"
+    }
+  },
+  "wave_2_spend": {
+    "probe_lost": {
+      "job": "6b12a2385f905d9800551a42",
+      "usd": 1.2,
+      "note": "buffered stdout and a 15m ceiling: no artefact"
+    },
+    "misfires": [
+      {
+        "job": "6b12a65edccc34da944d3423",
+        "usd": 0.02
+      },
+      {
+        "job": "6b12a74c5f905d980055322f",
+        "usd": 0.06
+      }
+    ],
+    "the_run": {
+      "job": "6b12a842dccc34da944d3d33",
+      "usd": 3.17
+    },
+    "wave_usd": 4.45,
+    "track_usd": 7.81,
+    "cap_usd": {
+      "wave": 4.5,
+      "track": 8.0
+    }
+  },
+  "window_contribution_where_both_windows_observed_a_task": {
+    "base": {
+      "tasks_observed_at_both": [
+        "memory-budget-plan-micro9-of-36",
+        "expert-choice-route-t8-e4-c2"
+      ],
+      "passed_at_32768": 0,
+      "passed_at_131072": 2
+    },
+    "stage1": {
+      "tasks_observed_at_both": [
+        "expert-choice-route-t8-e4-c2",
+        "memory-budget-plan-micro9-of-36",
+        "ring-allgather-w4-c2-i64",
+        "memory-budget-plan-micro10-of-40"
+      ],
+      "passed_at_32768": 1,
+      "passed_at_131072": 4
+    },
+    "caveat": "these are the replies that concluded first, so neither column is a pass@1 over the twelve"
+  }
+}
