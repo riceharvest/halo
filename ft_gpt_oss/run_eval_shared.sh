@@ -101,12 +101,13 @@ SERVE_ARGV=/tmp/serve_argv.json
 # The engine argv comes from the harness, which is the only place the recipe is written down.
 if [ -n "${DRY_RUN:-}" ]; then
   echo "+ python3 -m ft_gpt_oss.eval_generate --serve --port $PORT --model $MODEL \\"
-  echo "+   --lora-name $ADAPTER_NAME --lora-path $ADAPTER --dry-run --no-generation-config | head -1"
+  echo "+   --lora-name $ADAPTER_NAME --lora-path $ADAPTER --out /tmp/argv-unused --dry-run"
 else
   mkdir -p "$OUT_ROOT"
   python3 -m ft_gpt_oss.eval_generate \
     --serve --port "$PORT" --model "$MODEL" \
     --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
+    --out /tmp/argv-unused \
     --dry-run --no-generation-config | head -1 > "$SERVE_ARGV"
   echo "engine argv: $(cat "$SERVE_ARGV")"
   python3 -c 'import json, os, sys
