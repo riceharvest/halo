@@ -60,7 +60,7 @@ print(f"rows={len(rows)} fenced={fenced}", flush=True)
 assert fenced == len(rows), "the bank is not the fenced one"
 PY
 
-mkdir -p "$OUT" /tmp/publish
+mkdir -p "$OUT"
 
 # Every step up to the trainer, for a `cpu-basic` preflight: cloning, the dataset gate, the repo's
 # visibility and the publish path all run here, so a typo costs $0.01 instead of a GPU hour.
@@ -85,49 +85,6 @@ print(f"repo {repo} exists, private={info.private}", flush=True)
 assert info.private, "the model repo is public"
 PY
 
-cat > /tmp/publish/publish.py <<'PY'
-"""Copy a directory to the bucket mount and upload it to the private Hub repo; verify both."""
-
-import os
-import shutil
-import sys
-from pathlib import Path
-
-from huggingface_hub import HfApi
-
-src = Path(sys.argv[1])
-bucket_dst = None if sys.argv[2] == "-" else Path(sys.argv[2])
-path_in_repo = sys.argv[3]
-label = sys.argv[4]
-files = sorted(path for path in src.rglob("*") if path.is_file())
-
-if bucket_dst is not None:
-    for path in files:
-        target = bucket_dst / path.relative_to(src)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
-    on_disk = sum(1 for path in files if (bucket_dst / path.relative_to(src)).exists())
-    print(f"[{label}] bucket {bucket_dst}: {on_disk}/{len(files)} files", flush=True)
-
-api = HfApi()
-# A run directory holds the checkpoints too, and the adapter in them is already at the repo root: upload
-# the top-level files (trainer state, adapter config, log) and leave the nested copies to the bucket.
-ignore = ["checkpoint-*", "checkpoint-*/*"] if not path_in_repo and src.name.startswith("ft-meta") else None
-commit = api.upload_folder(
-    folder_path=str(src),
-    repo_id=os.environ["MODEL_REPO"],
-    repo_type="model",
-    path_in_repo=path_in_repo,
-    ignore_patterns=ignore,
-    commit_message=f"{label}: {len(files)} files from {src.name}",
-)
-listed = {
-    entry.rfilename
-    for entry in api.list_repo_tree(os.environ["MODEL_REPO"], repo_type="model", recursive=True)
-    if hasattr(entry, "rfilename")
-}
-print(f"[{label}] hub commit={commit.oid} files_on_repo={len(listed)}", flush=True)
-PY
 
 echo "== train =="
 if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -137,19 +94,18 @@ if [ "${DRY_RUN:-0}" = "1" ]; then
             [ -f "$dir/adapter_model.safetensors" ] || continue
             name=$(basename "$dir")
             [ -f "/tmp/publish/$name.published" ] && continue
-            python3 /tmp/publish/publish.py "$dir" "-" "" "$name"
+            python3 "$WORK/ft_meta/jobs/publish_dir.py" "$dir" - "$MODEL_REPO" model "" "$name"
             touch "/tmp/publish/$name.published"
         done
     }
     publish_checkpoints
-    python3 /tmp/publish/publish.py "$OUT" "-" "" "run-dir"
+    python3 "$WORK/ft_meta/jobs/publish_dir.py" "$OUT" - "$MODEL_REPO" model "" "run-dir"
     echo "DRY_RUN=1: preflight complete, the trainer was not started"
     exit 0
 fi
 
 set +e
 python scripts/training/sft.py ft_meta/configs/sft_lora_v1.yaml \
-    --dataset=data/ft_meta/train.jsonl \
     --dataset_num_proc=1 \
     --output_dir="$OUT" \
     --report_to=none \
@@ -165,7 +121,7 @@ publish_checkpoints() {
         name=$(basename "$dir")
         [ -f "/tmp/publish/$name.published" ] && continue
         echo "-- $name has its weights on disk: publishing now --"
-        python3 /tmp/publish/publish.py "$dir" "/outputs/$PREFIX/$name" "" "$name"
+        python3 "$WORK/ft_meta/jobs/publish_dir.py" "$dir" "/outputs/$PREFIX/$name" "$MODEL_REPO" model "" "$name"
         touch "/tmp/publish/$name.published"
     done
 }
@@ -182,7 +138,8 @@ fi
 publish_checkpoints
 
 echo "== publish the run directory (adapter config, tokenizer, template, trainer state, log) =="
-python3 /tmp/publish/publish.py "$OUT" "/outputs/$PREFIX" "" "run-dir"
+python3 "$WORK/ft_meta/jobs/publish_dir.py" "$OUT" "/outputs/$PREFIX" "$MODEL_REPO" model "" "run-dir" \
+    --ignore 'checkpoint-*' --ignore 'checkpoint-*/*'
 cp /tmp/train.log "/outputs/$PREFIX/train.log"
 
 python3 - <<'PY'
