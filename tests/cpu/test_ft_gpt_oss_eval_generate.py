@@ -184,7 +184,10 @@ def test_a_reply_that_never_reached_its_final_channel_is_recorded_not_repaired()
     tasks = load_tasks()[:1]
     replies, receipt = run_bank(
         tasks,
-        lambda task, seed: {"choices": [{"message": {"content": "", "reasoning_content": "x"}}]},
+        lambda task, seed: {
+            "choices": [{"message": {"content": "", "reasoning_content": "x"}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 700, "completion_tokens": 29632},
+        },
         model="m",
         seeds=(42,),
     )
@@ -192,6 +195,9 @@ def test_a_reply_that_never_reached_its_final_channel_is_recorded_not_repaired()
     assert graded["pass_at_1"] == 0.0
     assert graded["reason_histogram"] == {"missing_code_block": 1}
     assert graded["answered_in_final_channel"] == 0
+    # The tokens it spent thinking are counted: an empty answer is not a free one.
+    assert graded["completion_tokens"]["max"] == 29632
+    assert graded["length_capped"] == 1
 
 
 def test_a_copied_training_prompt_is_reported_beside_the_full_bank_score(tmp_path: Path):
@@ -283,3 +289,7 @@ def test_the_cli_dry_run_prints_the_served_recipe_without_a_gpu(capsys: pytest.C
     assert "max_tokens" not in body
     assert body["model"] == "stage1"
     assert body["chat_template_kwargs"]["reasoning_effort"] == "high"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

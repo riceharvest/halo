@@ -49,6 +49,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -92,6 +93,8 @@ SERVED_MODEL_NAME = "gpt-oss-20b"
 DEFAULT_PORT = 8000
 DEFAULT_TIMEOUT_S = 1800
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.90
+#: Concurrent turns, so one long reasoning answer is not the wall clock of the whole bank.
+DEFAULT_WORKERS = 8
 
 
 def serve_command(
@@ -338,8 +341,14 @@ def run_bank(
     seeds: Sequence[int] = DEFAULT_SEEDS,
     label: str = "",
     timeout_s: float | None = None,
+    workers: int = DEFAULT_WORKERS,
 ) -> tuple[list[dict[str, Any]], Receipt]:
-    """Ask ``client`` for every task once per seed and grade each reply with the verifier."""
+    """Ask ``client`` for every task once per seed and grade each reply with the verifier.
+
+    Requests run concurrently because a client is a server batching them anyway, and one
+    turn at a time would put a long reasoning answer's wall clock on every task in turn.
+    ``map`` keeps the rows in bank order, so two runs of the same replies write the same file.
+    """
     receipt = Receipt(
         track="ft-gpt-oss",
         mode="generated",
@@ -347,52 +356,53 @@ def run_bank(
         seeds=tuple(seeds),
         started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
-    replies: list[dict[str, Any]] = []
     started = time.time()
-    for task in tasks:
-        for seed in seeds:
-            began = time.time()
-            row: dict[str, Any] = {
-                "task_id": str(task["task_id"]),
-                "seed": seed,
-                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)),
-            }
-            try:
-                payload = client(task, seed)
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
-                row.update({"response": "", "reasoning": "", "finish_reason": "transport_error", "error": str(exc)})
-                replies.append(row)
-                receipt.results.append(
-                    TaskResult(
-                        task_id=str(task["task_id"]),
-                        seed=seed,
-                        correct=False,
-                        failure_reason="harness_error",
-                        detail=f"transport: {exc}",
-                    )
-                )
-                continue
-            reply = read_reply(payload)
-            graded = grade_response(task, reply["content"], timeout=timeout_s)
-            graded.seed = seed
-            graded.prompt_tokens = reply["prompt_tokens"]
-            graded.completion_tokens = reply["completion_tokens"]
-            row.update(
-                {
-                    "response": reply["content"],
-                    "reasoning": reply["reasoning"],
-                    "finish_reason": reply["finish_reason"],
-                    "prompt_tokens": reply["prompt_tokens"],
-                    "completion_tokens": reply["completion_tokens"],
-                    "reasoning_chars": len(reply["reasoning"]),
-                    "answer_channel": "final" if reply["content"].strip() else "missing",
-                    "duration_s": round(time.time() - began, 3),
-                    "passed": graded.correct,
-                    "failure_reason": graded.failure_reason,
-                }
+    pairs = [(index, task, seed) for index, task in enumerate(tasks) for seed in seeds]
+
+    def _one(pair: tuple[int, dict[str, Any], int]) -> tuple[dict[str, Any], TaskResult]:
+        _, task, seed = pair
+        began = time.time()
+        row: dict[str, Any] = {
+            "task_id": str(task["task_id"]),
+            "seed": seed,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(began)),
+        }
+        try:
+            payload = client(task, seed)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
+            row.update({"response": "", "reasoning": "", "finish_reason": "transport_error", "error": str(exc)})
+            return row, TaskResult(
+                task_id=str(task["task_id"]),
+                seed=seed,
+                correct=False,
+                failure_reason="harness_error",
+                detail=f"transport: {exc}",
             )
-            replies.append(row)
-            receipt.results.append(graded)
+        reply = read_reply(payload)
+        graded = grade_response(task, reply["content"], timeout=timeout_s)
+        graded.seed = seed
+        graded.prompt_tokens = reply["prompt_tokens"]
+        graded.completion_tokens = reply["completion_tokens"]
+        row.update(
+            {
+                "response": reply["content"],
+                "reasoning": reply["reasoning"],
+                "finish_reason": reply["finish_reason"],
+                "prompt_tokens": reply["prompt_tokens"],
+                "completion_tokens": reply["completion_tokens"],
+                "reasoning_chars": len(reply["reasoning"]),
+                "answer_channel": "final" if reply["content"].strip() else "missing",
+                "duration_s": round(time.time() - began, 3),
+                "passed": graded.correct,
+                "failure_reason": graded.failure_reason,
+            }
+        )
+        return row, graded
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pairs) or 1))) as pool:
+        outcomes = list(pool.map(_one, pairs))
+    replies = [row for row, _ in outcomes]
+    receipt.results = [result for _, result in outcomes]
     receipt.wall_clock_s = round(time.time() - started, 1)
     return replies, receipt
 
@@ -439,7 +449,13 @@ def summarise(
 ) -> dict[str, Any]:
     """The graded receipt: pass@1, the reason histogram, token spread and the overlap gate."""
     summary = receipt.summary()
-    tokens = [int(row.get("completion_tokens") or 0) for row in replies if row.get("response")]
+    # Every reply the server produced counts, including one that never reached its final
+    # channel: a run that spent 30k tokens thinking and answered nothing did spend them.
+    tokens = [
+        int(row.get("completion_tokens") or 0)
+        for row in replies
+        if row.get("finish_reason") not in (None, "", "transport_error")
+    ]
     reasons = Counter(row.get("failure_reason") or "passed" for row in replies)
     length_capped = sum(1 for row in replies if row.get("finish_reason") == "length")
     payload: dict[str, Any] = {
@@ -529,6 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--server-log", type=Path, default=None)
     parser.add_argument("--server-timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--timeout", type=float, default=None, help="per-task grading budget, seconds")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="concurrent turns")
     parser.add_argument("--dry-run", action="store_true", help="print the server argv and the first body, then stop")
     parser.add_argument("--no-generation-config", action="store_true", help="use built-in decode defaults")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -618,6 +635,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seeds=seeds,
             label=args.label,
             timeout_s=args.timeout,
+            workers=args.workers,
         )
     finally:
         if server is not None:

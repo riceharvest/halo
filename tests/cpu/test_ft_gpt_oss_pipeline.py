@@ -279,3 +279,7 @@ def test_the_manifest_is_filled_and_claims_no_unmeasured_number():
     # The dataset is staged as a private draft, and the manifest says so rather than implying it is public.
     assert manifest["finetune"]["dataset"] == STAGED_DATASET
     assert "private" in manifest["notes"].lower() and "staged" in manifest["notes"].lower()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

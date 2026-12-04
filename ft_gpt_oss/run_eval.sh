@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Base vs Stage-1 on the ft-gpt-oss execution-verified bank, on one node, inside the pinned vLLM image.
+#
+# The image serves the engine (no Docker here: a job already is the container), and
+# ft_gpt_oss.eval_generate drives it. Each model's graded result is uploaded the moment it
+# finishes, so a later failure cannot cost the earlier number. A Stage-1 run is gated on a
+# two-task smoke first: an adapter the engine cannot load stops the run there instead of after
+# fifty tasks scored against the base weights.
+#
+# Usage, from the directory that holds the kit (the checkout, or the untarred kit in a job):
+#   ADAPTER=/outputs/checkpoints/.../checkpoint-14 OUT_ROOT=/outputs/evals/ft-gpt-oss-day4 \
+#     bash ft_gpt_oss/run_eval.sh
+#   DRY_RUN=1 ADAPTER=/x/checkpoint-14 bash ft_gpt_oss/run_eval.sh   # print the three commands
+set -euo pipefail
+
+KIT_DIR="${KIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PYTHONPATH="$KIT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH
+MODEL="${MODEL:-unsloth/gpt-oss-20b-BF16}"
+OUT_ROOT="${OUT_ROOT:-/outputs/evals/ft-gpt-oss-day4}"
+ADAPTER="${ADAPTER:-}"
+ADAPTER_NAME="${ADAPTER_NAME:-stage1}"
+EVAL_REPO="${EVAL_REPO:-dario000000/ft-gpt-oss-evals}"
+TRAIN_ROWS="${TRAIN_ROWS:-$KIT_DIR/train_verified.jsonl}"
+WORKERS="${WORKERS:-16}"
+SEEDS="${SEEDS:-42}"
+BASE_PORT="${BASE_PORT:-8000}"
+ADAPTER_PORT="${ADAPTER_PORT:-8001}"
+# Optional: a second Stage-1 pass under the template it was trained with (its own diagnostic).
+STAGE1_TEMPLATE="${STAGE1_TEMPLATE:-}"
+
+run() {
+  if [ -n "${DRY_RUN:-}" ]; then
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+publish() {  # publish <label>
+  local label="$1"
+  local folder="$OUT_ROOT/$label"
+  if [ -z "${DRY_RUN:-}" ] && [ ! -f "$folder/graded.json" ]; then
+    echo "publish $label: no graded.json under $folder" >&2
+    return 1
+  fi
+  if [ -z "${HF_TOKEN:-}" ]; then
+    echo "publish $label: HF_TOKEN unset, the result stays on the bucket" >&2
+    return 0
+  fi
+  run python3 -c "
+import sys
+from huggingface_hub import HfApi
+HfApi().upload_folder(
+    repo_id='$EVAL_REPO',
+    repo_type='dataset',
+    folder_path='$folder',
+    path_in_repo='$label',
+    commit_message='ft-gpt-oss eval: $label',
+)
+print('published $label to $EVAL_REPO')
+"
+}
+
+train_rows_flag=()
+if [ -f "$TRAIN_ROWS" ]; then
+  train_rows_flag=(--train-rows "$TRAIN_ROWS")
+else
+  echo "no training rows at $TRAIN_ROWS: the overlap gate is reported as not run" >&2
+fi
+
+echo "== base: $MODEL on the full bank =="
+run python3 -m ft_gpt_oss.eval_generate \
+  --serve --port "$BASE_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+  --out "$OUT_ROOT/base" --label base "${train_rows_flag[@]}"
+publish base
+
+if [ -n "$ADAPTER" ]; then
+  echo "== stage 1 smoke: $ADAPTER_NAME loads, two tasks =="
+  run python3 -m ft_gpt_oss.eval_generate \
+    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers 2 --seeds "$SEEDS" --limit 2 \
+    --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
+    --out "$OUT_ROOT/stage1-smoke" --label stage1-smoke
+
+  echo "== stage 1: $ADAPTER_NAME on the full bank =="
+  run python3 -m ft_gpt_oss.eval_generate \
+    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+    --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
+    --out "$OUT_ROOT/stage1" --label stage1 "${train_rows_flag[@]}"
+  publish stage1
+
+  if [ -n "$STAGE1_TEMPLATE" ]; then
+    echo "== stage 1 under its training template: $STAGE1_TEMPLATE =="
+    run python3 -m ft_gpt_oss.eval_generate \
+      --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+      --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" --chat-template "$STAGE1_TEMPLATE" \
+      --out "$OUT_ROOT/stage1-template" --label stage1-template "${train_rows_flag[@]}"
+    publish stage1-template
+  fi
+else
+  echo "ADAPTER unset: base only"
+fi
+
+echo "== done =="
