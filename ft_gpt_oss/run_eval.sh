@@ -31,6 +31,13 @@ STAGE1_TEMPLATE="${STAGE1_TEMPLATE:-}"
 # Empty means the harness default: the checkpoint's own 131,072. Set it only to reproduce a
 # narrower window on purpose, which the graded.json then records.
 WINDOW="${WINDOW:-}"
+# A subset file (ft_gpt_oss/eval_subset_day4.json) and the key that names the ids to run. The
+# full bank is the default, and a subset run records both in graded.json.
+SUBSET="${SUBSET:-}"
+SUBSET_KEY="${SUBSET_KEY:-}"
+# Completion-token budget for one model's run, so a reply with no cap cannot eat the reserve.
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"
+SMOKE_LIMIT="${SMOKE_LIMIT:-2}"
 
 run() {
   if [ -n "${DRY_RUN:-}" ]; then
@@ -72,6 +79,19 @@ if [ -n "$WINDOW" ]; then
   window_flag=(--context-window "$WINDOW")
 fi
 
+subset_flag=()
+if [ -n "$SUBSET" ]; then
+  subset_flag=(--subset "$SUBSET")
+  if [ -n "$SUBSET_KEY" ]; then
+    subset_flag+=(--subset-key "$SUBSET_KEY")
+  fi
+fi
+
+budget_flag=()
+if [ -n "$MAX_TOTAL_TOKENS" ]; then
+  budget_flag=(--max-total-tokens "$MAX_TOTAL_TOKENS")
+fi
+
 train_rows_flag=()
 if [ -f "$TRAIN_ROWS" ]; then
   train_rows_flag=(--train-rows "$TRAIN_ROWS")
@@ -79,22 +99,25 @@ else
   echo "no training rows at $TRAIN_ROWS: the overlap gate is reported as not run" >&2
 fi
 
-echo "== base: $MODEL on the full bank =="
+echo "== base: $MODEL on ${SUBSET:-the full bank} =="
 run python3 -m ft_gpt_oss.eval_generate \
-  --serve --port "$BASE_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" "${window_flag[@]}" \
+  --serve --port "$BASE_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+  "${window_flag[@]}" "${subset_flag[@]}" "${budget_flag[@]}" \
   --out "$OUT_ROOT/base" --label base "${train_rows_flag[@]}"
 publish base
 
 if [ -n "$ADAPTER" ]; then
-  echo "== stage 1 smoke: $ADAPTER_NAME loads, two tasks =="
+  echo "== stage 1 smoke: $ADAPTER_NAME loads, $SMOKE_LIMIT tasks =="
   run python3 -m ft_gpt_oss.eval_generate \
-    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers 2 --seeds "$SEEDS" --limit 2 "${window_flag[@]}" \
+    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers 2 --seeds "$SEEDS" --limit "$SMOKE_LIMIT" \
+    "${window_flag[@]}" "${subset_flag[@]}" "${budget_flag[@]}" \
     --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
     --out "$OUT_ROOT/stage1-smoke" --label stage1-smoke
 
-  echo "== stage 1: $ADAPTER_NAME on the full bank =="
+  echo "== stage 1: $ADAPTER_NAME on ${SUBSET:-the full bank} =="
   run python3 -m ft_gpt_oss.eval_generate \
-    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" "${window_flag[@]}" \
+    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+    "${window_flag[@]}" "${subset_flag[@]}" "${budget_flag[@]}" \
     --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
     --out "$OUT_ROOT/stage1" --label stage1 "${train_rows_flag[@]}"
   publish stage1

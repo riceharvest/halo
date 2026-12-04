@@ -28,12 +28,14 @@ from ft_gpt_oss.eval_generate import (
     VLLM_IMAGE,
     chat_body,
     check_window,
+    load_subset,
     messages_for,
     overlapping_task_ids,
     read_reply,
     regrade,
     resolve_sampling,
     run_bank,
+    select_tasks,
     serve_command,
     summarise,
     wait_until_ready,
@@ -310,6 +312,116 @@ def test_the_cli_dry_run_prints_the_served_recipe_without_a_gpu(capsys: pytest.C
     assert "max_tokens" not in body
     assert body["model"] == "stage1"
     assert body["chat_template_kwargs"]["reasoning_effort"] == "high"
+
+
+def _budget_client(calls: list[int]):
+    """A stand-in engine that answers with a fenced block and a fixed token count per turn."""
+
+    def client(task: dict[str, Any], seed: int) -> dict[str, Any]:
+        calls.append(1)
+        return {
+            "choices": [
+                {"message": {"content": "```python\nprint(1)\n```", "reasoning_content": "x"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 400, "completion_tokens": 1000},
+        }
+
+    return client
+
+
+def test_the_subset_file_names_the_tasks_a_run_covers(tmp_path: Path):
+    """A subset is read from the file, in its own order, and an id the bank lacks stops the run."""
+    bank = load_tasks()
+    path = tmp_path / "subset.json"
+    path.write_text(
+        json.dumps(
+            {
+                "selected_key": "sampled_9",
+                "sampled_9": [bank[9]["task_id"], bank[4]["task_id"]],
+                "sampled_2": [bank[1]["task_id"]],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    key, ids = load_subset(path)
+    assert key == "sampled_9"
+    assert ids == [bank[9]["task_id"], bank[4]["task_id"]]
+    assert load_subset(path, key="sampled_2")[1] == [bank[1]["task_id"]]
+    # The order is the file's, not the bank's: two runs of the same subset ask the same order.
+    assert [task["task_id"] for task in select_tasks(bank, ids)] == ids
+
+    with pytest.raises(ValueError, match="does not hold"):
+        select_tasks(bank, [bank[0]["task_id"], "ft-gpt-oss/no-such-task"])
+    with pytest.raises(ValueError, match="no id list"):
+        load_subset(path, key="sampled_nothing")
+
+
+def test_the_spend_stop_skips_a_task_instead_of_grading_it_a_zero():
+    """Past the token budget no new turn starts, and what was skipped is named, not scored."""
+    tasks = load_tasks()[:4]
+    calls: list[int] = []
+    budget: dict[str, Any] = {}
+    replies, receipt = run_bank(
+        tasks,
+        _budget_client(calls),
+        model="m",
+        seeds=(42,),
+        workers=1,
+        max_total_tokens=1500,
+        budget=budget,
+    )
+
+    # Two turns fit in 1,500 tokens at 1,000 each; the third starts only if the stop missed.
+    assert len(calls) == 2
+    assert len(replies) == 2 and len(receipt.results) == 2
+    assert budget["completion_tokens_spent"] == 2000
+    assert budget["max_total_tokens"] == 1500
+    assert budget["stopped_early"] is True
+    assert budget["skipped_tasks"] == sorted(task["task_id"] for task in tasks[2:])
+    # The denominator is what was attempted, so a skipped task cannot pass or fail.
+    assert summarise(receipt, replies, meta={"budget": budget}, tasks=tasks)["summary"]["runs"] == 2
+
+
+def test_a_run_with_no_budget_stop_attempts_every_task():
+    """Without a budget the same bank is four turns, and nothing is reported as skipped."""
+    tasks = load_tasks()[:4]
+    budget: dict[str, Any] = {}
+    replies, receipt = run_bank(
+        tasks, _budget_client([]), model="m", seeds=(42,), max_total_tokens=None, budget=budget
+    )
+    assert len(replies) == 4
+    assert budget == {
+        "max_total_tokens": None,
+        "completion_tokens_spent": 4000,
+        "stopped_early": False,
+        "skipped_tasks": [],
+    }
+
+
+def test_the_fenced_block_count_reads_the_reply_not_the_grade():
+    """Whether a reply holds code at all is counted straight out of text, beside the reasons."""
+    tasks = load_tasks()[:3]
+
+    def client(task: dict[str, Any], seed: int) -> dict[str, Any]:
+        if task["task_id"] == tasks[0]["task_id"]:
+            content, reasoning = "```python\\nprint(1)\\n```", ""
+        elif task["task_id"] == tasks[1]["task_id"]:
+            content, reasoning = "", "analysis that ends in ```python\\nprint(1)\\n```"
+        else:
+            content, reasoning = "prose only", "analysis with no code"
+        return {
+            "choices": [{"message": {"content": content, "reasoning_content": reasoning}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 400, "completion_tokens": 10},
+        }
+
+    replies, receipt = run_bank(tasks, client, model="m", seeds=(42,))
+    graded = summarise(receipt, replies, meta={}, tasks=tasks)
+    assert graded["fenced_block"] == {"replies": 3, "in_answer": 1, "in_any_channel": 2}
+    # The count is independent of grading: a fence in the text is not a correct answer, and
+    # the fence buried in analysis reaches no answer channel at all.
+    assert graded["answered_in_final_channel"] == 2
+    assert graded["pass_at_1"] == 0.0
 
 
 if __name__ == "__main__":

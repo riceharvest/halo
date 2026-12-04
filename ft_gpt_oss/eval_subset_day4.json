@@ -1,0 +1,70 @@
+{
+  "bank": "ft_gpt_oss/eval_tasks.jsonl",
+  "bank_rows": 50,
+  "bank_sha256": "7603222b31ae124140204afad3395eb2c9efbc8e665fa793922d8accc718a2d1",
+  "verifier": "ft_gpt_oss/eval_verifier.py, unchanged",
+  "difficulty_field": "difficulty",
+  "stratum": "medium",
+  "stratum_rows": 35,
+  "rule": "Take every task the bank marks difficulty == medium (35 of 50); sort those by task_id; take k ranks spaced evenly over the sorted list, index round(i*(34)/(k-1)) for i in 0..k-1. The rule reads the bank's difficulty field and the task ids and nothing else: no reply, no score and no 32768 result entered it, and the ids were fixed before any 131072 run.",
+  "selected_key": "sampled_12",
+  "sampled_12": [
+    "ft-gpt-oss/checkpoint-shard-w3-154",
+    "ft-gpt-oss/checkpoint-shard-w5-43",
+    "ft-gpt-oss/expert-choice-route-t16-e6-c3",
+    "ft-gpt-oss/expert-choice-route-t8-e4-c2",
+    "ft-gpt-oss/json-repair-ids-and-tags",
+    "ft-gpt-oss/memory-budget-plan-micro10-of-40",
+    "ft-gpt-oss/memory-budget-plan-micro9-of-36",
+    "ft-gpt-oss/ring-allgather-w4-c2-i64",
+    "ft-gpt-oss/toolcall-schema-embed",
+    "ft-gpt-oss/toolcall-schema-search",
+    "ft-gpt-oss/weight-sync-buckets-b2048-exact",
+    "ft-gpt-oss/weight-sync-buckets-b700-remainder"
+  ],
+  "sampled_12_domains": {
+    "agent-reliability": 3,
+    "checkpointing": 2,
+    "distributed-training": 5,
+    "moe-routing": 2
+  },
+  "sampled_20": [
+    "ft-gpt-oss/checkpoint-shard-w3-154",
+    "ft-gpt-oss/checkpoint-shard-w4-33",
+    "ft-gpt-oss/checkpoint-shard-w6-10",
+    "ft-gpt-oss/expert-choice-route-t12-e3-c5",
+    "ft-gpt-oss/expert-choice-route-t32-e2-c1",
+    "ft-gpt-oss/expert-choice-route-t8-e4-c2",
+    "ft-gpt-oss/json-repair-flags-and-nulls",
+    "ft-gpt-oss/json-repair-paths-and-floats",
+    "ft-gpt-oss/json-repair-toolcall-classic",
+    "ft-gpt-oss/memory-budget-plan-micro5-of-20",
+    "ft-gpt-oss/memory-budget-plan-micro6-of-30",
+    "ft-gpt-oss/ring-allgather-w2-c4-f32",
+    "ft-gpt-oss/ring-allgather-w3-c3-f32",
+    "ft-gpt-oss/ring-allgather-w5-c1-f64",
+    "ft-gpt-oss/toolcall-schema-embed",
+    "ft-gpt-oss/toolcall-schema-grep",
+    "ft-gpt-oss/toolcall-schema-tokenize",
+    "ft-gpt-oss/weight-sync-buckets-b1024-attn",
+    "ft-gpt-oss/weight-sync-buckets-b333-odd",
+    "ft-gpt-oss/weight-sync-buckets-b700-remainder"
+  ],
+  "sampled_20_domains": {
+    "agent-reliability": 6,
+    "checkpointing": 3,
+    "distributed-training": 8,
+    "moe-routing": 3
+  },
+  "why_12_not_20": "Priced from the 32768 run's own token counts, on the assumption the brief sets: a reply that was cut at 32768 runs to its conclusion, which for a reply that never closed the analysis channel means the checkpoint's 131072 window. At 32768 in the 20-task sample Base was cut on 20/20 and Stage-1 on 17/20, so that assumption costs 20*131072 + 17*131072 + 3 answered = 4,871,606 completion tokens for the pair. At the measured 1,672 tok/s aggregate that is $4.05, and at a discounted 1,400 tok/s (longer attention path) $4.83, plus about $0.50 of engine start for the two models: $4.55 to $5.33, which is over the $4.50 this wave has, before the probe's own cost. The same arithmetic on the 12-task sample: 10/12 and 9/12 cut, 2,549,379 tokens, $2.12 to $2.53 plus starts, $2.62 to $3.03 \u2014 which leaves room for the probe and about $1 of slack for a throughput assumption that is wrong in the wrong direction.",
+  "priced_assumptions": {
+    "tokens_per_reply_if_cut": 131072,
+    "tokens_per_reply_if_concluded": "as measured at 32768",
+    "aggregate_throughput_tok_s": [
+      1672,
+      1400
+    ],
+    "h200_usd_per_hour": 5.0,
+    "engine_start_usd_per_model": 0.25
+  }
+}

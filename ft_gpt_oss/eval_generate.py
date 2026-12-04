@@ -47,6 +47,7 @@ import json
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -99,6 +100,9 @@ DEFAULT_TIMEOUT_S = 1800
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.90
 #: Concurrent turns, so one long reasoning answer is not the wall clock of the whole bank.
 DEFAULT_WORKERS = 8
+#: What a fenced block starts with, counted straight out of the reply text rather than by the
+#: verifier: whether a model emits code at all is a fact about the reply, not about the grade.
+CODE_FENCE = "```"
 
 
 def serve_command(
@@ -193,6 +197,34 @@ def messages_for(task: dict[str, Any]) -> list[dict[str, str]]:
         {"role": "system", "content": SOLVER_SYSTEM},
         {"role": "user", "content": str(task["prompt"])},
     ]
+
+
+def load_subset(path: Path | str, *, key: str | None = None) -> tuple[str, list[str]]:
+    """The ``(key, task ids)`` of a subset file, under ``key`` or its own ``selected_key``.
+
+    The subset is a record fixed before a run: which tasks a score covers, and the rule that
+    chose them. Reading the ids from one file keeps the choice out of the command line, where
+    a different list could be passed with the same label.
+    """
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    chosen = key or payload.get("selected_key")
+    ids = payload.get(chosen) if chosen else None
+    if not ids:
+        raise ValueError(f"{path} holds no id list under {chosen!r}")
+    return str(chosen), [str(item) for item in ids]
+
+
+def select_tasks(tasks: Sequence[dict[str, Any]], ids: Sequence[str]) -> list[dict[str, Any]]:
+    """The bank rows ``ids`` names, in the order the ids are given.
+
+    An id the bank does not hold stops the run here, rather than shrinking a denominator and
+    reporting a pass@1 over whatever happened to match.
+    """
+    by_id = {str(task["task_id"]): task for task in tasks}
+    missing = [task_id for task_id in ids if task_id not in by_id]
+    if missing:
+        raise ValueError(f"the subset names tasks the bank does not hold: {missing}")
+    return [by_id[task_id] for task_id in ids]
 
 
 def chat_body(
@@ -346,12 +378,21 @@ def run_bank(
     label: str = "",
     timeout_s: float | None = None,
     workers: int = DEFAULT_WORKERS,
+    max_total_tokens: int | None = None,
+    budget: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], Receipt]:
     """Ask ``client`` for every task once per seed and grade each reply with the verifier.
 
     Requests run concurrently because a client is a server batching them anyway, and one
     turn at a time would put a long reasoning answer's wall clock on every task in turn.
     ``map`` keeps the rows in bank order, so two runs of the same replies write the same file.
+
+    ``max_total_tokens`` is the spend stop: a reply with no completion cap can run to the
+    window, so a task is only started while the completion tokens already spent are under the
+    budget. It is checked before a request, so the turns already in flight (at most
+    ``workers``) still finish and are paid for; ``budget`` is filled with what was spent and
+    which tasks the stop skipped, and a skipped task is absent from the receipts rather than
+    graded as a failure it did not have.
     """
     receipt = Receipt(
         track="ft-gpt-oss",
@@ -362,9 +403,16 @@ def run_bank(
     )
     started = time.time()
     pairs = [(index, task, seed) for index, task in enumerate(tasks) for seed in seeds]
+    spent = {"tokens": 0}
+    skipped: list[str] = []
+    lock = threading.Lock()
 
-    def _one(pair: tuple[int, dict[str, Any], int]) -> tuple[dict[str, Any], TaskResult]:
+    def _one(pair: tuple[int, dict[str, Any], int]) -> tuple[dict[str, Any], TaskResult] | None:
         _, task, seed = pair
+        with lock:
+            if max_total_tokens is not None and spent["tokens"] >= max_total_tokens:
+                skipped.append(str(task["task_id"]))
+                return None
         began = time.time()
         row: dict[str, Any] = {
             "task_id": str(task["task_id"]),
@@ -401,13 +449,24 @@ def run_bank(
                 "failure_reason": graded.failure_reason,
             }
         )
+        with lock:
+            spent["tokens"] += reply["completion_tokens"]
         return row, graded
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pairs) or 1))) as pool:
-        outcomes = list(pool.map(_one, pairs))
+        outcomes = [outcome for outcome in pool.map(_one, pairs) if outcome is not None]
     replies = [row for row, _ in outcomes]
     receipt.results = [result for _, result in outcomes]
     receipt.wall_clock_s = round(time.time() - started, 1)
+    if budget is not None:
+        budget.update(
+            {
+                "max_total_tokens": max_total_tokens,
+                "completion_tokens_spent": spent["tokens"],
+                "stopped_early": bool(skipped),
+                "skipped_tasks": sorted(skipped),
+            }
+        )
     return replies, receipt
 
 
@@ -462,6 +521,16 @@ def summarise(
     ]
     reasons = Counter(row.get("failure_reason") or "passed" for row in replies)
     length_capped = sum(1 for row in replies if row.get("finish_reason") == "length")
+    # Whether a model writes code at all, read off the reply text rather than the grade: a
+    # window-bound run and a model that never answers look the same in a reason histogram, and
+    # they look nothing alike here.
+    fenced = {
+        "replies": len(replies),
+        "in_answer": sum(1 for row in replies if CODE_FENCE in str(row.get("response") or "")),
+        "in_any_channel": sum(
+            1 for row in replies if CODE_FENCE in (str(row.get("response") or "") + str(row.get("reasoning") or ""))
+        ),
+    }
     payload: dict[str, Any] = {
         "meta": meta,
         "summary": summary,
@@ -475,6 +544,7 @@ def summarise(
             "total": sum(tokens),
         },
         "length_capped": length_capped,
+        "fenced_block": fenced,
         "answered_in_final_channel": sum(1 for row in replies if row.get("answer_channel") == "final"),
         "decontamination": None,
         "results": [result.to_dict() for result in receipt.results],
@@ -581,6 +651,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seeds", default=",".join(str(seed) for seed in DEFAULT_SEEDS))
     parser.add_argument("--limit", type=int, default=None, help="first N tasks only, for a smoke run")
     parser.add_argument("--tasks", type=Path, default=None)
+    parser.add_argument("--subset", type=Path, default=None, help="subset file; its ids are the tasks the run covers")
+    parser.add_argument(
+        "--subset-key", default=None, help="which id list in --subset (default: the file's selected_key)"
+    )
+    parser.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=None,
+        help="stop starting tasks once this many completion tokens are spent (the turns in flight still finish)",
+    )
     parser.add_argument("--train-rows", type=Path, default=None, help="training JSONL, for the overlap gate")
     parser.add_argument("--out", type=Path, required=True, help="directory for responses.jsonl and graded.json")
     parser.add_argument("--label", default="", help="name written into graded.json (base, stage1, ...)")
@@ -595,6 +675,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     tasks = load_tasks(args.tasks) if args.tasks else load_tasks()
+    subset_key = None
+    if args.subset is not None:
+        subset_key, ids = load_subset(args.subset, key=args.subset_key)
+        tasks = select_tasks(tasks, ids)
     tasks = tasks[: args.limit] if args.limit else tasks
     seeds = tuple(int(part) for part in args.seeds.split(",") if part.strip())
     generation_config = {} if args.no_generation_config else load_generation_config(args.model, revision=args.revision)
@@ -669,6 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     server: Server | None = None
     entry: dict[str, Any] = {}
+    budget: dict[str, Any] = {}
     try:
         if args.serve:
             server = start_server(
@@ -712,6 +797,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             label=args.label,
             timeout_s=args.timeout,
             workers=args.workers,
+            max_total_tokens=args.max_total_tokens,
+            budget=budget,
         )
     finally:
         if server is not None:
@@ -742,6 +829,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_tokens": args.max_tokens,
         "seeds": list(seeds),
         "tasks": len(tasks),
+        "subset": str(args.subset) if args.subset is not None else None,
+        "subset_key": subset_key,
+        "budget": budget,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": sys.platform,
     }
@@ -755,6 +845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "reason_histogram": graded["reason_histogram"],
                 "completion_tokens": graded["completion_tokens"],
                 "length_capped": graded["length_capped"],
+                "fenced_block": graded["fenced_block"],
                 "answered_in_final_channel": graded["answered_in_final_channel"],
                 "responses": str(responses_path),
                 "graded": str(graded_path),
@@ -766,6 +857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "CODE_FENCE",
     "CONTEXT_WINDOW",
     "DEFAULT_MODEL",
     "REASONING_EFFORT",
@@ -774,6 +866,7 @@ __all__ = [
     "chat_body",
     "check_window",
     "load_generation_config",
+    "load_subset",
     "main",
     "messages_for",
     "read_reply",
