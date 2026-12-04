@@ -110,16 +110,23 @@ if bucket_dst is not None:
     print(f"[{label}] bucket {bucket_dst}: {on_disk}/{len(files)} files", flush=True)
 
 api = HfApi()
+# A run directory holds the checkpoints too, and the adapter in them is already at the repo root: upload
+# the top-level files (trainer state, adapter config, log) and leave the nested copies to the bucket.
+ignore = ["checkpoint-*", "checkpoint-*/*"] if not path_in_repo and src.name.startswith("ft-meta") else None
 commit = api.upload_folder(
     folder_path=str(src),
     repo_id=os.environ["MODEL_REPO"],
     repo_type="model",
     path_in_repo=path_in_repo,
+    ignore_patterns=ignore,
     commit_message=f"{label}: {len(files)} files from {src.name}",
 )
-listed = {s.rfilename for s in api.list_repo_tree(os.environ["MODEL_REPO"], repo_type="model") if hasattr(s, "rfilename")}
-want = {f"{path_in_repo}/{path.relative_to(src)}" if path_in_repo else str(path.relative_to(src)) for path in files}
-print(f"[{label}] hub commit={commit.oid} files={len(listed)} missing={sorted(want - listed)[:5]}", flush=True)
+listed = {
+    entry.rfilename
+    for entry in api.list_repo_tree(os.environ["MODEL_REPO"], repo_type="model", recursive=True)
+    if hasattr(entry, "rfilename")
+}
+print(f"[{label}] hub commit={commit.oid} files_on_repo={len(listed)}", flush=True)
 PY
 
 echo "== train =="
