@@ -380,6 +380,7 @@ def run_bank(
     workers: int = DEFAULT_WORKERS,
     max_total_tokens: int | None = None,
     budget: dict[str, Any] | None = None,
+    on_row: Callable[[dict[str, Any], TaskResult], None] | None = None,
 ) -> tuple[list[dict[str, Any]], Receipt]:
     """Ask ``client`` for every task once per seed and grade each reply with the verifier.
 
@@ -393,6 +394,10 @@ def run_bank(
     ``workers``) still finish and are paid for; ``budget`` is filled with what was spent and
     which tasks the stop skipped, and a skipped task is absent from the receipts rather than
     graded as a failure it did not have.
+
+    ``on_row`` sees each graded reply the moment it lands. A reply that runs to the window
+    takes half an hour, so a run can end with the platform killing it; what has already
+    finished is worth keeping, and the caller writes it out.
     """
     receipt = Receipt(
         track="ft-gpt-oss",
@@ -451,6 +456,8 @@ def run_bank(
         )
         with lock:
             spent["tokens"] += reply["completion_tokens"]
+        if on_row is not None:
+            on_row(row, graded)
         return row, graded
 
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(pairs) or 1))) as pool:
@@ -606,6 +613,13 @@ def regrade(
     return summarise(receipt, replies, meta=meta, tasks=tasks, train_rows=train_rows)
 
 
+def stream_row(out_dir: Path, row: dict[str, Any]) -> None:
+    """Append one graded reply to ``responses.jsonl`` as it lands, not at the end of the run."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / "responses.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+
 def write_outputs(
     out_dir: Path,
     replies: Sequence[dict[str, Any]],
@@ -636,6 +650,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--model", default=DEFAULT_MODEL, help="checkpoint to serve, and to read generation_config.json from"
     )
     parser.add_argument("--revision", default=None, help="revision of --model on the Hub")
+    parser.add_argument(
+        "--generation-config-from",
+        default=None,
+        help="checkpoint whose generation_config.json the decode comes from (default: --model; needed "
+        "when --base-url makes --model a served name rather than a checkpoint)",
+    )
     parser.add_argument("--lora-name", default=None, help="served adapter name")
     parser.add_argument("--lora-path", default=None, help="local adapter directory")
     parser.add_argument("--max-lora-rank", type=int, default=16, help="the adapter's r")
@@ -665,7 +685,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="directory for responses.jsonl and graded.json")
     parser.add_argument("--label", default="", help="name written into graded.json (base, stage1, ...)")
     parser.add_argument("--regrade", type=Path, default=None, help="grade stored responses.jsonl again, no GPU")
-    parser.add_argument("--previous", type=Path, default=None, help="a graded.json whose meta the re-grade reuses")
+    parser.add_argument(
+        "--previous",
+        type=Path,
+        default=None,
+        help="a graded.json, or a run's meta.json, whose meta the re-grade reuses",
+    )
     parser.add_argument("--server-log", type=Path, default=None)
     parser.add_argument("--server-timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--timeout", type=float, default=None, help="per-task grading budget, seconds")
@@ -681,7 +706,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks = select_tasks(tasks, ids)
     tasks = tasks[: args.limit] if args.limit else tasks
     seeds = tuple(int(part) for part in args.seeds.split(",") if part.strip())
-    generation_config = {} if args.no_generation_config else load_generation_config(args.model, revision=args.revision)
+    config_source = args.generation_config_from or args.model
+    generation_config = (
+        {} if args.no_generation_config else load_generation_config(config_source, revision=args.revision)
+    )
     sampling = resolve_sampling(generation_config, temperature=args.temperature, top_p=args.top_p, top_k=args.top_k)
     served = args.lora_name or SERVED_MODEL_NAME
     base_url = args.base_url or f"http://127.0.0.1:{args.port}/v1"
@@ -691,7 +719,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.loads(line) for line in args.regrade.read_text(encoding="utf-8").splitlines() if line.strip()
         ]
         previous = json.loads(args.previous.read_text(encoding="utf-8")) if args.previous else {}
-        meta = dict(previous.get("meta") or {})
+        meta = dict(previous.get("meta") or previous)
         meta.update(
             {"regraded_from": str(args.regrade), "regraded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         )
@@ -754,55 +782,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     server: Server | None = None
     entry: dict[str, Any] = {}
     budget: dict[str, Any] = {}
+    if args.serve:
+        server = start_server(
+            serve_command(
+                args.model,
+                port=args.port,
+                context_window=args.context_window,
+                lora_name=args.lora_name,
+                lora_path=args.lora_path,
+                max_lora_rank=args.max_lora_rank,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                chat_template=args.chat_template,
+            ),
+            base_url=base_url,
+            log_path=args.server_log or (args.out / "server.log"),
+            timeout_s=args.server_timeout_s,
+            require_models=tuple(name for name in (args.lora_name,) if name),
+        )
     try:
-        if args.serve:
-            server = start_server(
-                serve_command(
-                    args.model,
-                    port=args.port,
-                    context_window=args.context_window,
-                    lora_name=args.lora_name,
-                    lora_path=args.lora_path,
-                    max_lora_rank=args.max_lora_rank,
-                    gpu_memory_utilization=args.gpu_memory_utilization,
-                    chat_template=args.chat_template,
-                ),
-                base_url=base_url,
-                log_path=args.server_log or (args.out / "server.log"),
-                timeout_s=args.server_timeout_s,
-                require_models=tuple(name for name in (args.lora_name,) if name),
-            )
         entry = get_models(base_url).get("data") or [{}]
         entry = next((item for item in entry if item.get("id") == SERVED_MODEL_NAME), entry[0] if entry else {})
         check_window(entry, context_window=args.context_window)
-        print(  # noqa: T201 - CLI output is the interface
-            json.dumps({"serving": served, "window": entry.get("max_model_len"), "decode": sampling})
-        )
-        replies, receipt = run_bank(
-            tasks,
-            lambda task, seed: post_chat(
-                base_url,
-                chat_body(
-                    served,
-                    messages_for(task),
-                    sampling=sampling,
-                    seed=seed,
-                    reasoning_effort=args.reasoning_effort,
-                    max_tokens=args.max_tokens,
-                ),
-                timeout_s=args.server_timeout_s,
-            ),
-            model=served,
-            seeds=seeds,
-            label=args.label,
-            timeout_s=args.timeout,
-            workers=args.workers,
-            max_total_tokens=args.max_total_tokens,
-            budget=budget,
-        )
-    finally:
+    except Exception:
         if server is not None:
-            print(f"server exit {server.stop()}")  # noqa: T201 - CLI output is the interface
+            server.stop()
+        raise
+    print(  # noqa: T201 - CLI output is the interface
+        json.dumps({"serving": served, "window": entry.get("max_model_len"), "decode": sampling}),
+        flush=True,
+    )
 
     train_rows = None
     if args.train_rows is not None:
@@ -826,6 +834,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "reasoning_parser": f"{REASONING_PARSER} ({REASONING_PARSER_PLUGIN})",
         "decode": sampling,
         "generation_config": generation_config,
+        "generation_config_from": config_source,
         "max_tokens": args.max_tokens,
         "seeds": list(seeds),
         "tasks": len(tasks),
@@ -835,6 +844,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "host": sys.platform,
     }
+    # The receipt is written before the first reply, so a run the platform kills still says
+    # what it was: its rows are in responses.jsonl and its conditions are here.
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    replies, receipt = run_bank(
+        tasks,
+        lambda task, seed: post_chat(
+            base_url,
+            chat_body(
+                served,
+                messages_for(task),
+                sampling=sampling,
+                seed=seed,
+                reasoning_effort=args.reasoning_effort,
+                max_tokens=args.max_tokens,
+            ),
+            timeout_s=args.server_timeout_s,
+        ),
+        model=served,
+        seeds=seeds,
+        label=args.label,
+        timeout_s=args.timeout,
+        workers=args.workers,
+        max_total_tokens=args.max_total_tokens,
+        budget=budget,
+        on_row=lambda row, _result: stream_row(args.out, row),
+    )
+    if server is not None:
+        print(f"server exit {server.stop()}")  # noqa: T201 - CLI output is the interface
     graded = summarise(receipt, replies, meta=meta, tasks=tasks, train_rows=train_rows)
     responses_path, graded_path = write_outputs(args.out, replies, graded)
     print(  # noqa: T201 - CLI output is the interface
@@ -875,6 +914,7 @@ __all__ = [
     "run_bank",
     "serve_command",
     "start_server",
+    "stream_row",
     "summarise",
     "wait_until_ready",
     "write_outputs",

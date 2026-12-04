@@ -37,6 +37,7 @@ from ft_gpt_oss.eval_generate import (
     run_bank,
     select_tasks,
     serve_command,
+    stream_row,
     summarise,
     wait_until_ready,
     write_outputs,
@@ -422,6 +423,90 @@ def test_the_fenced_block_count_reads_the_reply_not_the_grade():
     # the fence buried in analysis reaches no answer channel at all.
     assert graded["answered_in_final_channel"] == 2
     assert graded["pass_at_1"] == 0.0
+
+
+def test_every_reply_reaches_disk_as_it_lands_not_at_the_end(tmp_path: Path):
+    """A run the platform kills keeps the replies it already has: they stream, then get rewritten."""
+    tasks = load_tasks()[:3]
+    streamed: list[dict[str, Any]] = []
+    replies, receipt = run_bank(
+        tasks,
+        _budget_client([]),
+        model="m",
+        seeds=(42,),
+        on_row=lambda row, _result: streamed.append(row),
+    )
+    assert len(streamed) == 3
+    # Rows land in completion order, which is the point: the file grows while the run is going.
+    assert sorted(row["task_id"] for row in streamed) == sorted(task["task_id"] for task in tasks)
+
+    for row in streamed:
+        stream_row(tmp_path, row)
+    lines = (tmp_path / "responses.jsonl").read_text(encoding="utf-8").splitlines()
+    assert sorted(json.loads(line)["task_id"] for line in lines) == sorted(task["task_id"] for task in tasks)
+    # The final write replaces the stream rather than duplicating it, and puts the rows back
+    # in bank order so two runs of the same replies write the same file.
+    write_outputs(tmp_path, replies, summarise(receipt, replies, meta={}, tasks=tasks))
+    final = (tmp_path / "responses.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["task_id"] for line in final] == [task["task_id"] for task in tasks]
+
+
+def test_the_decode_settings_can_come_from_a_checkpoint_the_requests_do_not_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Under --base-url the model name is a served name; the decode still comes from the checkpoint."""
+    asked: list[str] = []
+
+    def fake_load(model: str, *, revision: str | None = None) -> dict[str, Any]:
+        asked.append(model)
+        return {"top_p": 1.0, "top_k": -1}
+
+    monkeypatch.setattr(eval_generate, "load_generation_config", fake_load)
+    status = eval_generate.main(
+        [
+            "--base-url",
+            "http://127.0.0.1:8000/v1",
+            "--model",
+            "stage1",
+            "--generation-config-from",
+            eval_generate.DEFAULT_MODEL,
+            "--out",
+            "/tmp/unused",
+            "--dry-run",
+        ]
+    )
+    assert status == 0
+    assert asked == [eval_generate.DEFAULT_MODEL]
+
+
+def test_a_killed_run_regrades_from_the_receipt_it_wrote_first(tmp_path: Path):
+    """meta.json is written before the first reply, and a re-grade reuses it as the record."""
+    tasks = load_tasks()[:2]
+    replies, _receipt = run_bank(tasks, _budget_client([]), model="gpt-oss-20b", seeds=(42,))
+    stored = tmp_path / "responses.jsonl"
+    for row in replies:
+        stream_row(tmp_path, row)
+    meta = {"label": "base", "context_window": CONTEXT_WINDOW, "served_model": "gpt-oss-20b"}
+    (tmp_path / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    status = eval_generate.main(
+        [
+            "--base-url",
+            "http://127.0.0.1:8000/v1",
+            "--regrade",
+            str(stored),
+            "--previous",
+            str(tmp_path / "meta.json"),
+            "--out",
+            str(tmp_path),
+            "--no-generation-config",
+        ]
+    )
+    assert status == 0
+    payload = json.loads((tmp_path / "graded.json").read_text(encoding="utf-8"))
+    assert payload["meta"]["context_window"] == CONTEXT_WINDOW
+    assert payload["meta"]["served_model"] == "gpt-oss-20b"
+    assert payload["summary"]["runs"] == 2
 
 
 if __name__ == "__main__":
