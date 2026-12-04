@@ -22,6 +22,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from huggingface_hub import HfApi
+
 
 def publish(
     src: Path,
@@ -33,8 +35,6 @@ def publish(
     ignore_patterns: Sequence[str] = (),
 ) -> dict[str, object]:
     """Copy to the mount, upload to the repo, and report both with the commit the Hub returned."""
-    from huggingface_hub import HfApi
-
     files = sorted(path for path in src.rglob("*") if path.is_file())
     if not files:
         raise SystemExit(f"[{label}] {src} holds no file to publish")
@@ -47,7 +47,7 @@ def publish(
             shutil.copy2(path, target)
         on_disk = sum(1 for path in files if (bucket_dst / path.relative_to(src)).exists())
         report["bucket"] = {"path": str(bucket_dst), "files_on_disk": on_disk}
-        print(f"[{label}] bucket {bucket_dst}: {on_disk}/{len(files)} files", flush=True)
+        print(f"[{label}] bucket {bucket_dst}: {on_disk}/{len(files)} files", flush=True)  # noqa: T201 - job log
 
     api = HfApi()
     commit = api.upload_folder(
@@ -64,7 +64,7 @@ def publish(
         if hasattr(entry, "rfilename")
     }
     report["hub"] = {"repo": repo_id, "repo_type": repo_type, "commit": commit.oid, "files_on_repo": len(listed)}
-    print(f"[{label}] hub {repo_id} commit={commit.oid} files_on_repo={len(listed)}", flush=True)
+    print(f"[{label}] hub {repo_id} commit={commit.oid} files_on_repo={len(listed)}", flush=True)  # noqa: T201
     return report
 
 

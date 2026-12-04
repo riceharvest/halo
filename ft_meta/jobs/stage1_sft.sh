@@ -60,7 +60,7 @@ print(f"rows={len(rows)} fenced={fenced}", flush=True)
 assert fenced == len(rows), "the bank is not the fenced one"
 PY
 
-mkdir -p "$OUT"
+mkdir -p "$OUT" /tmp/publish
 
 # Every step up to the trainer, for a `cpu-basic` preflight: cloning, the dataset gate, the repo's
 # visibility and the publish path all run here, so a typo costs $0.01 instead of a GPU hour.

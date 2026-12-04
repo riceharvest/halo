@@ -111,18 +111,22 @@ def fence_row(row: dict[str, Any]) -> dict[str, Any]:
     content = str(messages[index].get("content") or "")
     if not solution:
         raise ValueError(f"{built.get('task_id')}: row carries no solution to fence")
-    if not content.startswith(solution):
-        raise ValueError(f"{built.get('task_id')}: the solution is not a prefix of the assistant turn")
-    prefix = code_prefix(content)
-    if prefix is None or prefix.strip() != solution.strip():
-        raise ValueError(f"{built.get('task_id')}: the solution is not the code the assistant turn starts with")
     try:
         ast.parse(solution)
     except SyntaxError as exc:
         raise ValueError(f"{built.get('task_id')}: the solution does not parse: {exc}") from exc
 
     already_fenced = content.strip().startswith(FENCE_OPEN) and content.count(FENCE_CLOSE) == 2
-    if not already_fenced:
+    if already_fenced:
+        body = content.strip()[len(FENCE_OPEN) : -len(FENCE_CLOSE)].strip("\n")
+        if body.strip() != solution.strip():
+            raise ValueError(f"{built.get('task_id')}: the turn is fenced, but not around its own solution")
+    else:
+        if not content.startswith(solution):
+            raise ValueError(f"{built.get('task_id')}: the solution is not a prefix of the assistant turn")
+        prefix = code_prefix(content)
+        if prefix is None or prefix.strip() != solution.strip():
+            raise ValueError(f"{built.get('task_id')}: the solution is not the code the assistant turn starts with")
         messages[index]["content"] = fence_code(solution)
         if "completion" in built and built["completion"] == content:
             built["completion"] = messages[index]["content"]
