@@ -12,8 +12,11 @@ Facts the harness holds to, each of which a model comparison dies without:
   ``--max-model-len`` leaves after the prompt. A cap turns a long reasoning turn into a
   truncated answer that scores zero for the harness's reasons rather than for the model's,
   and it hides the length distribution a training run is supposed to move.
-- **32,768 context**, asserted against the server's own ``/v1/models`` reply rather than
-  assumed, so a silently shortened window fails the run instead of the model.
+- **The checkpoint's own window**, not a budget someone picked: gpt-oss-20b's
+  ``max_position_embeddings`` is 131,072 (YaRN, ``original_max_position_embeddings`` 4,096), so
+  that is the default here and a narrower one has to be asked for explicitly. The window the
+  server reports in ``/v1/models`` must equal the one the run claims, so a silently shortened
+  engine fails the run instead of being blamed on the model.
 - **gpt-oss harmony parsing from the image's plugin**, not a regex here. The image serves
   gpt-oss with vLLM's harmony pipeline off, so the CoT stays in the text; the
   ``openai_gptoss`` reasoning-parser plugin registered from ``/opt/gpt_oss_reasoning_parser.py``
@@ -82,8 +85,9 @@ VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 #: The image's gpt-oss plugins: it serves the family with vLLM's harmony pipeline off.
 REASONING_PARSER_PLUGIN = "/opt/gpt_oss_reasoning_parser.py"
 REASONING_PARSER = "openai_gptoss"
-#: The window the run holds the server to.
-CONTEXT_WINDOW = 32768
+#: The checkpoint's own ``max_position_embeddings``: gpt-oss-20b is YaRN-extended to 131,072.
+#: A narrower window binds long reasoning turns and reports the cut as the model's failure.
+CONTEXT_WINDOW = 131072
 #: ``reasoning_effort`` the harmony template reads; ``high`` is gpt-oss's highest level.
 REASONING_EFFORT = "high"
 #: The pair Halo's gpt-oss-20b recipes train, and the adapter's own ``base_model_name_or_path``.

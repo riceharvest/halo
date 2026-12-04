@@ -77,7 +77,8 @@ def test_the_server_argv_is_the_pinned_recipe_with_the_plugin_and_the_adapter():
     base = serve_command()
     assert base[:2] == ["vllm", "serve"]
     assert base[2] == eval_generate.DEFAULT_MODEL
-    assert base[base.index("--max-model-len") + 1] == str(CONTEXT_WINDOW) == "32768"
+    # The default window is the checkpoint's own 131,072, not a truncating budget of ours.
+    assert base[base.index("--max-model-len") + 1] == str(CONTEXT_WINDOW) == "131072"
     assert base[base.index("--served-model-name") + 1] == SERVED_MODEL_NAME
     assert base[base.index("--reasoning-parser-plugin") + 1] == REASONING_PARSER_PLUGIN
     assert base[base.index("--reasoning-parser") + 1] == REASONING_PARSER

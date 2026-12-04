@@ -28,6 +28,9 @@ BASE_PORT="${BASE_PORT:-8000}"
 ADAPTER_PORT="${ADAPTER_PORT:-8001}"
 # Optional: a second Stage-1 pass under the template it was trained with (its own diagnostic).
 STAGE1_TEMPLATE="${STAGE1_TEMPLATE:-}"
+# Empty means the harness default: the checkpoint's own 131,072. Set it only to reproduce a
+# narrower window on purpose, which the graded.json then records.
+WINDOW="${WINDOW:-}"
 
 run() {
   if [ -n "${DRY_RUN:-}" ]; then
@@ -64,6 +67,11 @@ print('published $label to $EVAL_REPO')
 "
 }
 
+window_flag=()
+if [ -n "$WINDOW" ]; then
+  window_flag=(--context-window "$WINDOW")
+fi
+
 train_rows_flag=()
 if [ -f "$TRAIN_ROWS" ]; then
   train_rows_flag=(--train-rows "$TRAIN_ROWS")
@@ -73,20 +81,20 @@ fi
 
 echo "== base: $MODEL on the full bank =="
 run python3 -m ft_gpt_oss.eval_generate \
-  --serve --port "$BASE_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+  --serve --port "$BASE_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" "${window_flag[@]}" \
   --out "$OUT_ROOT/base" --label base "${train_rows_flag[@]}"
 publish base
 
 if [ -n "$ADAPTER" ]; then
   echo "== stage 1 smoke: $ADAPTER_NAME loads, two tasks =="
   run python3 -m ft_gpt_oss.eval_generate \
-    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers 2 --seeds "$SEEDS" --limit 2 \
+    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers 2 --seeds "$SEEDS" --limit 2 "${window_flag[@]}" \
     --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
     --out "$OUT_ROOT/stage1-smoke" --label stage1-smoke
 
   echo "== stage 1: $ADAPTER_NAME on the full bank =="
   run python3 -m ft_gpt_oss.eval_generate \
-    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+    --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" "${window_flag[@]}" \
     --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
     --out "$OUT_ROOT/stage1" --label stage1 "${train_rows_flag[@]}"
   publish stage1
@@ -94,7 +102,7 @@ if [ -n "$ADAPTER" ]; then
   if [ -n "$STAGE1_TEMPLATE" ]; then
     echo "== stage 1 under its training template: $STAGE1_TEMPLATE =="
     run python3 -m ft_gpt_oss.eval_generate \
-      --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" \
+      --serve --port "$ADAPTER_PORT" --model "$MODEL" --workers "$WORKERS" --seeds "$SEEDS" "${window_flag[@]}" \
       --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" --chat-template "$STAGE1_TEMPLATE" \
       --out "$OUT_ROOT/stage1-template" --label stage1-template "${train_rows_flag[@]}"
     publish stage1-template
