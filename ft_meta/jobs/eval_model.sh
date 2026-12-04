@@ -25,7 +25,10 @@ WORK=${WORK:-/tmp/halo-work}
 MODEL_TAG=${MODEL_TAG:?set MODEL_TAG (base, stage1, ...)}
 MODEL_ID=${MODEL_ID:-meta-models/Muse-Glimmer-30B}
 MODEL_REVISION=${MODEL_REVISION:-1297fd7dfeac4598948a5d15886968435c81c2b7}
-SERVED_NAME=${SERVED_NAME:-$MODEL_TAG}
+# vLLM refuses a LoRA whose name matches a served model, so the base model keeps one name and the
+# adapter answers under its own: a request asks for `stage1`, never for the base name.
+SERVED_NAME=${SERVED_NAME:-base}
+LORA_NAME=${LORA_NAME:-stage1}
 LORA_PATH=${LORA_PATH:-}
 LORA_REPO=${LORA_REPO:-dario000000/ft-meta-stage1-lora-v2}
 PREFIX=${PREFIX:-evals/ft-meta-day4}
@@ -65,9 +68,13 @@ print('downloaded', '$LORA_REPO')
 "
 fi
 if [ -n "$LORA_PATH" ]; then
+    REQUEST_MODEL=$LORA_NAME
     ls -l "$LORA_PATH" | head -12
     test -f "$LORA_PATH/adapter_model.safetensors" || { echo "FATAL: no adapter_model.safetensors"; exit 1; }
+else
+    REQUEST_MODEL=$SERVED_NAME
 fi
+echo "serving $SERVED_NAME, requesting $REQUEST_MODEL"
 
 OUT=/tmp/out/eval-$MODEL_TAG
 mkdir -p "$OUT"
@@ -105,10 +112,11 @@ echo "server healthy"
 echo "== generate and grade ($MODEL_TAG) =="
 python3 -m ft_meta.eval_generate \
     --base-url http://127.0.0.1:8000/v1 \
-    --model "$SERVED_NAME" \
+    --model "$REQUEST_MODEL" \
     --tasks ft_meta/eval_tasks.jsonl \
     --out-dir "$OUT" \
     --label "$MODEL_TAG" \
+    --progress \
     --model-id "$MODEL_ID" \
     --model-revision "$MODEL_REVISION" \
     --concurrency "${CONCURRENCY:-8}" \
