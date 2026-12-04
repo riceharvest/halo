@@ -145,7 +145,7 @@
     "probe_lost": {
       "job": "6b12a2385f905d9800551a42",
       "usd": 1.2,
-      "note": "buffered stdout and a 15m ceiling: no artefact"
+      "note": "published day4-w2/probe-base before its ceiling; the numbers are under wave_2_probe_131072"
     },
     "misfires": [
       {
@@ -188,5 +188,31 @@
       "passed_at_131072": 4
     },
     "caveat": "these are the replies that concluded first, so neither column is a pass@1 over the twelve"
+  },
+  "wave_2_probe_131072": {
+    "job": "6b12a2385f905d9800551a42",
+    "running_secs": 865,
+    "usd": 1.2,
+    "what": "Base, the first two subset tasks, 2 concurrent turns, 131072, no cap",
+    "base": {
+      "replies": 2,
+      "passed": 0,
+      "length_capped": 2,
+      "completion_tokens": {
+        "min": 130590,
+        "median": 130593.5,
+        "max": 130597
+      },
+      "wall_clock_s_per_reply": 626.8,
+      "tok_s_per_sequence": 208,
+      "answer_channel": "missing on both",
+      "fenced_in_answer": 0,
+      "fenced_in_any_channel": 1,
+      "reading": "Base decodes to the last token the window allows on these two tasks and never opens a final channel; at 131072 the binding constraint there is the model's looping, not the window"
+    },
+    "artefacts": {
+      "dataset": "dario000000/ft-gpt-oss-evals day4-w2/probe-base",
+      "note": "published a few seconds before the job's own 15-minute ceiling killed it"
+    }
   }
 }
