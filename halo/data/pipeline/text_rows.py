@@ -4,6 +4,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+from datasets import Features, List, Value
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -19,7 +20,13 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.data.pipeline.text_pieces import encode_text_documents
 from halo.models.introspection.context_window import is_bounded_length
+
+# Pinned, not inferred: a writer batch whose documents were all dropped would infer ``list<null>`` and fail casting the
+# next one. The widths ``datasets`` infers for these column names, so the rows are stored as the row map stored them.
+PACKED_TEXT_FEATURES = Features({"input_ids": List(Value("int32"))})
+TEXT_BATCH_FEATURES = Features({**PACKED_TEXT_FEATURES, "attention_mask": List(Value("int8"))})
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -152,31 +159,39 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
-    truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
+    packed: bool = False,
+) -> Callable[[dict[str, list]], dict[str, list]]:
+    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries. A
+    document whose text is empty or not a string, or whose ids come out empty, is left out of the batch, so no filter
+    pass follows the map. ``packed`` leaves the overflow to the packing strategy (``bfd_split`` keeps it, ``bfd`` drops
+    it) and writes no ``attention_mask``, which the pack would drop: run it with ``features=PACKED_TEXT_FEATURES``,
+    else ``TEXT_BATCH_FEATURES``. The ids come from
+    :func:`~halo.data.pipeline.text_pieces.encode_text_documents`, which resolves a repeated text's pieces once per
+    tokenizer and falls back to this tokenizer's own call for a document it cannot prove it reproduces."""
     eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - 1 if add_eos else max_length
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
+    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+        # A missing column drops every document, for the caller's all-dropped refusal to name the field.
+        documents = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
+        kept = []
+        for ids in encode_text_documents(tokenizer, documents):
+            if not packed and len(ids) > cap:
                 ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+            # The encode hands back a list of its own, so the terminator is appended rather than copied around one.
+            if add_eos:
+                ids.append(eos_id)
+            if ids:
+                kept.append(ids)
+        if packed:
+            return {"input_ids": kept}
+        return {"input_ids": kept, "attention_mask": [[1] * len(ids) for ids in kept]}
 
-    return process_row
+    return process_batch

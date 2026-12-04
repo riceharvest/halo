@@ -15,6 +15,7 @@ from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -41,6 +42,7 @@ from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_exampl
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
+from halo.log import warn_once
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
@@ -50,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
+
+# The callables a fork-started pool's workers read from the parent's memory, by their map's cache name, while it runs.
+_inherited_map_callables: dict[str, Callable] = {}
+
+_unforked_inheritance_warned: set[str] = set()
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -146,20 +153,51 @@ def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
     return ForkingPickler.loads(payload)
 
 
+def _get_inherited_map_callable(cache_key: str) -> Callable:
+    """The callable a forked worker inherited from the parent; a worker that was not forked from it raises."""
+    return _inherited_map_callables[cache_key]
+
+
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
     about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+    the bytes, which hold no helper's source, changes with the cache name. With ``inherited`` under the ``fork`` start
+    method it is not pickled at all: the workers read the parent's callable, sharing its pages, and only the cache name
+    crosses the task queue."""
 
-    def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
+    def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str, *, inherited: bool = False):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
         self._payload: bytes | None = None
+        start_method = multiprocess.get_start_method()
+        self.inherited = inherited and start_method == "fork"
+        if inherited and not self.inherited:
+            warn_once(
+                logger,
+                _unforked_inheritance_warned,
+                start_method,
+                "Map workers start by %r, not fork, so they cannot inherit the map callable: each task unpickles it.",
+                start_method,
+            )
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
 
+    @contextlib.contextmanager
+    def held_for_workers(self):
+        """The block in which workers forked from this process can read the callable."""
+        if not self.inherited:
+            yield
+            return
+        _inherited_map_callables[self._cache_key] = self._fn
+        try:
+            yield
+        finally:
+            del _inherited_map_callables[self._cache_key]
+
     def __reduce__(self):
+        if self.inherited:
+            return _get_inherited_map_callable, (self._cache_key,)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
             self._payload = bytes(ForkingPickler.dumps(self._fn))
@@ -273,6 +311,7 @@ def _cached_map_or_filter(
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
     decode_images: bool = True,
+    workers_inherit_fn: bool = False,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
@@ -308,8 +347,10 @@ def _cached_map_or_filter(
     )
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
+    held = contextlib.nullcontext()
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
-        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
+        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name, inherited=workers_inherit_fn)
+        held = fn.held_for_workers()
 
     source = dataset if decode_images else _with_undecoded_images(dataset)
     if json_typed:
@@ -319,13 +360,14 @@ def _cached_map_or_filter(
             fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
         work = _operation_work(operation, source, fn, desc, op_kwargs)
 
-    return coordinated_dataset_operation(
-        work,
-        dataset=dataset,
-        operation_name=operation_name,
-        num_proc=num_proc,
-        cache_file_name=cache_file_name,
-    )
+    with held:
+        return coordinated_dataset_operation(
+            work,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
 
 
 def coordinated_map(
@@ -335,12 +377,16 @@ def coordinated_map(
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
     decode_images: bool = True,
+    workers_inherit_fn: bool = False,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
     the function's source and closure do not show. ``decode_images=False`` hands ``map_fn`` each ``Image`` value as
-    stored, ``{"bytes", "path"}``, so an image it passes on keeps its encoded bytes; it needs ``features`` pinned."""
-    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, decode_images)
+    stored, ``{"bytes", "path"}``, so an image it passes on keeps its encoded bytes; it needs ``features`` pinned.
+    ``workers_inherit_fn`` lets fork-started workers run the parent's ``map_fn`` instead of unpickling a copy each."""
+    return _cached_map_or_filter(
+        "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, decode_images, workers_inherit_fn
+    )
 
 
 def coordinated_filter(
