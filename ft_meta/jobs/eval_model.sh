@@ -41,6 +41,14 @@ else
     cd "$WORK"
 fi
 git log -n 2 --oneline
+# The bucket's copy of the bundle failed to land twice, so a job would otherwise run yesterday's script.
+if [ -n "${EXPECT_COMMIT:-}" ]; then
+    head_sha=$(git rev-parse HEAD)
+    if [ "$head_sha" != "$EXPECT_COMMIT" ]; then
+        echo "FATAL: cloned $head_sha, expected $EXPECT_COMMIT (the bundle on the bucket is stale)" >&2
+        exit 1
+    fi
+fi
 export PYTHONPATH="$WORK"
 
 if [ -n "$LORA_PATH" ] && [ ! -d "$LORA_PATH" ]; then
