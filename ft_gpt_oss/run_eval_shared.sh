@@ -101,14 +101,20 @@ SERVE_ARGV=/tmp/serve_argv.json
 # The engine argv comes from the harness, which is the only place the recipe is written down.
 if [ -n "${DRY_RUN:-}" ]; then
   echo "+ python3 -m ft_gpt_oss.eval_generate --serve --port $PORT --model $MODEL \\"
-  echo "+   --lora-name $ADAPTER_NAME --lora-path $ADAPTER --out /tmp/argv-unused --dry-run"
+  echo "+   --lora-name $ADAPTER_NAME --lora-path $ADAPTER --out /tmp/argv-unused --dry-run > /tmp/dryrun.txt"
+  echo "+ python3 -c 'json.loads(first line)' /tmp/dryrun.txt > $SERVE_ARGV"
 else
   mkdir -p "$OUT_ROOT"
+  # Not `| head -1`: the harness prints the argv and the first body, and closing the pipe on the
+  # first of them kills it with a BrokenPipe. The file is read back instead.
   python3 -m ft_gpt_oss.eval_generate \
     --serve --port "$PORT" --model "$MODEL" \
     --lora-name "$ADAPTER_NAME" --lora-path "$ADAPTER" \
     --out /tmp/argv-unused \
-    --dry-run --no-generation-config | head -1 > "$SERVE_ARGV"
+    --dry-run --no-generation-config > /tmp/dryrun.txt
+  python3 -c 'import json, sys
+lines = [line for line in open(sys.argv[1]).read().splitlines() if line.strip()]
+json.dump(json.loads(lines[0]), open(sys.argv[2], "w"))' /tmp/dryrun.txt "$SERVE_ARGV"
   echo "engine argv: $(cat "$SERVE_ARGV")"
   python3 -c 'import json, os, sys
 argv = json.load(open(sys.argv[1]))
