@@ -21,6 +21,9 @@ OUT_ROOT="${OUT_ROOT:-/outputs/evals/ft-gpt-oss-day4}"
 ADAPTER="${ADAPTER:-}"
 ADAPTER_NAME="${ADAPTER_NAME:-stage1}"
 EVAL_REPO="${EVAL_REPO:-dario000000/ft-gpt-oss-evals}"
+# Where in the dataset repo a label lands. A second wave of the same track publishes beside the
+# first (day4-w2/base) instead of overwriting the run it is meant to be compared with.
+PUBLISH_PREFIX="${PUBLISH_PREFIX:-}"
 TRAIN_ROWS="${TRAIN_ROWS:-$KIT_DIR/train_verified.jsonl}"
 WORKERS="${WORKERS:-16}"
 SEEDS="${SEEDS:-42}"
@@ -52,6 +55,7 @@ run() {
 publish() {  # publish <label>
   local label="$1"
   local folder="$OUT_ROOT/$label"
+  local target="$PUBLISH_PREFIX$label"
   if [ -z "${DRY_RUN:-}" ] && [ ! -f "$folder/graded.json" ]; then
     echo "publish $label: no graded.json under $folder" >&2
     return 1
@@ -67,7 +71,7 @@ HfApi().upload_folder(
     repo_id='$EVAL_REPO',
     repo_type='dataset',
     folder_path='$folder',
-    path_in_repo='$label',
+    path_in_repo='$target',
     commit_message='ft-gpt-oss eval: $label',
 )
 print('published $label to $EVAL_REPO')
