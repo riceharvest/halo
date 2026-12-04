@@ -31,9 +31,14 @@ MAX_STEPS_OVERRIDE=${MAX_STEPS_OVERRIDE:-}
 export MODEL_REPO OUT PREFIX
 
 echo "== clone $BUNDLE ($BRANCH) =="
-git clone --quiet "$BUNDLE" "$WORK"
-cd "$WORK"
-git checkout --quiet "$BRANCH"
+# `-b`: a bundle made from one branch carries no HEAD to check out, so the branch is named here. A
+# wrapper that already cloned the branch to $WORK (so this file could be run at all) is reused.
+if [ -d "$WORK/.git" ]; then
+    cd "$WORK"
+else
+    git clone --quiet -b "$BRANCH" "$BUNDLE" "$WORK"
+    cd "$WORK"
+fi
 git log -n 2 --oneline
 export PYTHONPATH="$WORK"
 
