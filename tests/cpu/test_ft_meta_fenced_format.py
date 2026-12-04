@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import json
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,7 @@ from ft_meta.eval_generate import (
     SYSTEM_PROMPT,
     Answer,
     DecodeSettings,
+    GenerationError,
     answer_one,
     build_messages,
     generate_all,
@@ -350,6 +352,58 @@ def test_a_wrong_answer_fails_with_a_loud_reason_and_a_capped_answer_is_counted(
     assert report["completion_tokens"]["max"] == DEFAULT_CONTEXT
 
 
+def test_a_request_that_fails_keeps_the_other_answers_and_grades_missing():
+    """A wedged draw must cost one answer, not the run: 49 answers and one named empty row."""
+    tasks = [_task("ft-meta/fixture/a"), _task("ft-meta/fixture/b")]
+
+    calls = count(1)
+
+    def flaky(url, payload, headers, timeout):
+        """The first request never returns; the second answers."""
+        if next(calls) == 1:
+            raise GenerationError("request exceeded its 900s wall clock")
+        return {
+            "choices": [{"message": {"content": fence_code(SOLUTION)}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+        }
+
+    answers = generate_all(
+        tasks,
+        base_url="http://127.0.0.1:8000/v1",
+        model="stage1",
+        decode=DecodeSettings(),
+        concurrency=2,
+        transport=flaky,
+    )
+    assert [answer.answered for answer in answers] == [False, True]
+    graded = grade_all(tasks, answers)
+    assert graded[0]["correct"] is False
+    assert graded[0]["failure_reason"] == "missing_code_block"
+    assert graded[1]["correct"] is True
+    report = summarise(answers, graded)
+    assert report["no_answer"] == 1
+    assert report["no_answer_ids"] == ["ft-meta/fixture/a"]
+    assert report["passed"] == 1
+
+
+def test_answers_land_in_the_sink_as_they_finish(tmp_path):
+    """A killed job keeps every answer it paid for."""
+    tasks = [_task("ft-meta/fixture/a"), _task("ft-meta/fixture/b")]
+    sink = tmp_path / "responses.jsonl"
+    answers = generate_all(
+        tasks,
+        base_url="http://x/v1",
+        model="stage1",
+        decode=DecodeSettings(),
+        concurrency=1,
+        sink=sink,
+        transport=_reply(fence_code(SOLUTION)),
+    )
+    rows = [json.loads(line) for line in sink.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert [row["task_id"] for row in rows] == [answer.task_id for answer in answers]
+
+
 def test_the_written_outputs_carry_the_graded_number(tmp_path):
     tasks = [_task()]
     answers = generate_all(
@@ -364,8 +418,12 @@ def test_the_written_outputs_carry_the_graded_number(tmp_path):
         tmp_path, answers, tasks, summarise(answers, graded), {"label": "fixture", "max_tokens": None}
     )
     row = json.loads(responses.read_text(encoding="utf-8").splitlines()[0])
-    assert set(row) == {"task_id", "content", "raw_len", "usage", "finish_reason"}
+    assert set(row) == {"task_id", "content", "raw_len", "usage", "finish_reason", "error"}
     report = json.loads(graded_path.read_text(encoding="utf-8"))
     assert report["pass_at_1"] == 1.0
     assert report["manifest"]["max_tokens"] is None
     assert report["completion_tokens"]["median"] == 120
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

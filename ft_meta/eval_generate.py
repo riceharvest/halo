@@ -42,6 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from itertools import count
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from ft_meta.eval_verifier import grade_response, load_tasks
@@ -117,11 +118,17 @@ class Answer:
     raw_len: int
     usage: JSON = field(default_factory=dict)
     finish_reason: str = ""
+    error: str = ""
 
     @property
     def length_capped(self) -> bool:
         """True when the engine stopped at the context or a cap, so the answer is not the model's end."""
         return self.finish_reason == "length"
+
+    @property
+    def answered(self) -> bool:
+        """False when the request itself failed: an empty answer the verifier grades as missing."""
+        return not self.error
 
     def to_row(self) -> JSON:
         return {
@@ -130,6 +137,7 @@ class Answer:
             "raw_len": self.raw_len,
             "usage": self.usage,
             "finish_reason": self.finish_reason,
+            "error": self.error,
         }
 
 
@@ -227,6 +235,7 @@ def generate_all(
     timeout: float = 3600.0,
     concurrency: int = 8,
     progress: bool = False,
+    sink: Path | None = None,
     transport: Callable[[str, JSON, dict[str, str], float], JSON] = _post_json,
 ) -> list[Answer]:
     """Every task answered, in the order the bank lists them, with answers generated concurrently.
@@ -235,6 +244,18 @@ def generate_all(
     decode, and an estimate of the remaining time is what keeps a run inside its budget.
     """
     counter = count(1)
+    lock = Lock()
+    landed: list[Answer] = []
+    if sink is not None:
+        sink.write_text("", encoding="utf-8")
+
+    def record(answer: Answer) -> Answer:
+        """Append one finished answer to the sink, so a killed job still holds every answer it paid for."""
+        with lock:
+            landed.append(answer)
+            if sink is not None:
+                with sink.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(answer.to_row(), ensure_ascii=False) + "\n")
 
     def ask(task: JSON) -> Answer:
         answer = answer_one(
@@ -248,17 +269,39 @@ def generate_all(
             timeout=timeout,
             transport=transport,
         )
+        record(answer)
         if progress:
             done = next(counter)
             tokens = int((answer.usage or {}).get("completion_tokens") or 0)
             capped = " capped" if answer.length_capped else ""
+            status = f"error={answer.error}" if answer.error else f"tokens={tokens}{capped}"
             print(  # noqa: T201 - a job log is the only view of a long decode
-                f"[{done}/{len(tasks)}] {answer.task_id} tokens={tokens}{capped}", file=sys.stderr, flush=True
+                f"[{done}/{len(tasks)}] {answer.task_id} {status}", file=sys.stderr, flush=True
             )
         return answer
 
+    def guarded(task: JSON) -> Answer:
+        try:
+            return ask(task)
+        except GenerationError as exc:
+            answer = Answer(
+                task_id=str(task.get("task_id") or task.get("id")),
+                content="",
+                raw_len=0,
+                finish_reason="no_answer",
+                error=str(exc),
+            )
+            record(answer)
+            if progress:
+                print(  # noqa: T201 - a job log is the only view of a long decode
+                    f"[{next(counter)}/{len(tasks)}] {answer.task_id} error={answer.error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return answer
+
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        return list(pool.map(ask, tasks))
+        return list(pool.map(guarded, tasks))
 
 
 def grade_all(tasks: Sequence[JSON], answers: Sequence[Answer], *, timeout: float | None = None) -> list[JSON]:
@@ -296,6 +339,8 @@ def summarise(answers: Sequence[Answer], graded: Sequence[JSON]) -> JSON:
         "completion_tokens": _percentiles(completion),
         "length_capped": sum(1 for answer in answers if answer.length_capped),
         "empty_answers": sum(1 for answer in answers if not answer.content.strip()),
+        "no_answer": sum(1 for answer in answers if not answer.answered),
+        "no_answer_ids": [answer.task_id for answer in answers if not answer.answered],
         "answers_needing_header_strip": sum(1 for answer in answers if answer.raw_len != len(answer.content)),
         "rows": graded,
     }
@@ -378,7 +423,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=None, help="sampling seed; pass one to make a draw repeatable")
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--progress", action="store_true", help="one line per finished task, on stderr")
-    parser.add_argument("--timeout", type=float, default=3600.0, help="per-request seconds; uncapped decode is slow")
+    parser.add_argument(
+        "--partial",
+        action="store_true",
+        help="append each answer to responses.jsonl as it lands, so a killed run keeps what it paid for",
+    )
+    parser.add_argument(
+        "--deadline",
+        type=float,
+        default=900.0,
+        help="per-request wall clock, not a token cap: a draw that exceeds it is recorded as no answer",
+    )
     parser.add_argument("--api-key-env", default="EVAL_API_KEY", help="read the bearer token from this variable")
     parser.add_argument("--generation-config", type=Path, default=None, help="a local generation_config.json")
     parser.add_argument("--model-id", default=DEFAULT_MODEL, help="the weights' Hub id, for the decode settings")
@@ -413,9 +468,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         reasoning_effort=args.reasoning_effort,
         seed=args.seed,
         api_key=os.environ.get(args.api_key_env, ""),
-        timeout=args.timeout,
+        timeout=args.deadline,
         concurrency=args.concurrency,
         progress=args.progress,
+        sink=(args.out_dir / "responses.jsonl") if args.partial else None,
     )
     graded = grade_all(tasks, answers)
     report = summarise(answers, graded)

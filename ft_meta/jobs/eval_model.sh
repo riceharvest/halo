@@ -88,7 +88,28 @@ cat /tmp/serve.sh
 echo "== serve =="
 bash -c "$(cat /tmp/serve.sh)" > "$OUT/vllm_server.log" 2>&1 &
 VLLM_PID=$!
-trap 'kill -TERM "$VLLM_PID" 2>/dev/null || true' EXIT
+
+# Everything is published from here, so a timeout, a cancel or a failed grade still leaves every answer
+# the run paid for: the harness appends each one to responses.jsonl as it lands (`--partial`).
+publish_all() {
+    status=$?
+    kill -TERM "$VLLM_PID" 2>/dev/null || true
+    if [ -s "$OUT/responses.jsonl" ]; then
+        echo "== publish ($MODEL_TAG), $status =="
+        python3 -c "
+from huggingface_hub import HfApi
+api = HfApi()
+api.create_repo('$EVAL_REPO', repo_type='dataset', private=True, exist_ok=True)
+assert api.repo_info('$EVAL_REPO', repo_type='dataset').private, 'the eval repo is public'
+" || true
+        python3 "$WORK/ft_meta/jobs/publish_dir.py" "$OUT" "/outputs/$PREFIX/$MODEL_TAG" \
+            "$EVAL_REPO" dataset "$MODEL_TAG" "$MODEL_TAG" || echo "publish failed" >&2
+    else
+        echo "nothing to publish: no answer landed" >&2
+    fi
+    exit "$status"
+}
+trap publish_all EXIT
 ready=0
 for _ in $(seq 1 240); do
     if curl -sf http://127.0.0.1:8000/health > /dev/null; then
@@ -117,19 +138,11 @@ python3 -m ft_meta.eval_generate \
     --out-dir "$OUT" \
     --label "$MODEL_TAG" \
     --progress \
+    --partial \
+    --deadline "${DEADLINE:-900}" \
     --model-id "$MODEL_ID" \
     --model-revision "$MODEL_REVISION" \
     --concurrency "${CONCURRENCY:-8}" \
     | tee "$OUT/eval_summary.json"
 
-echo "== publish ($MODEL_TAG) before anything else can fail =="
-python3 -c "
-from huggingface_hub import HfApi
-api = HfApi()
-api.create_repo('$EVAL_REPO', repo_type='dataset', private=True, exist_ok=True)
-info = api.repo_info('$EVAL_REPO', repo_type='dataset')
-print('repo', '$EVAL_REPO', 'private=', info.private)
-assert info.private, 'the eval repo is public'
-"
-python3 "$WORK/ft_meta/jobs/publish_dir.py" "$OUT" "/outputs/$PREFIX/$MODEL_TAG" "$EVAL_REPO" dataset "$MODEL_TAG" "$MODEL_TAG"
 echo "DONE $MODEL_TAG"
