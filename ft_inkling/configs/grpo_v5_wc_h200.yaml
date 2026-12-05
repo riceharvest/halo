@@ -1,7 +1,8 @@
 # Inkling-2-Mini — Stage 2 Contrastive Offline GRPO v5 (White Circle gated: r_task * r_wc, 65 G=4 groups).
-# Point model_name_or_path at the merged Stage-1 SFT model (via `halo run merge-peft-adapters`), NOT
-# resume_from_checkpoint, so global_step=0 runs a fresh 1-epoch schedule and kl_beta=0.1 anchors to sft_v4.
-model_name_or_path: outputs/ft-inkling-sft-v4-merged
+# Load thinkingmachines/Inkling-2-Mini directly and merge outputs/ft-inkling-sft-v4 in memory via init_adapter_path,
+# so global_step=0 runs a fresh 1-epoch schedule and kl_beta=0.1 anchors to the merged Stage-1 SFT policy.
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+init_adapter_path: outputs/ft-inkling-sft-v4
 pad_token: "<|endoftext|>"
 moe_balancing: none
 

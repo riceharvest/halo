@@ -16,6 +16,12 @@ from halo.configs.script_arguments import (
 @dataclass
 class OfflineGRPOScriptArguments(GenerationEvalArguments, CommonScriptArguments):
     PROJECT_NAME: ClassVar[str] = "offline-grpo-tuning"
+    init_adapter_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Optional Stage-1 LoRA adapter directory to merge in memory before attaching a fresh Stage-2 adapter."
+        },
+    )
 
 
 @dataclass

@@ -123,6 +123,10 @@ def main():
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )
+    if args.init_adapter_path:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, args.init_adapter_path).merge_and_unload()
 
     # Both budgets are truncation caps here, and either may be null ("no cap"), so the tokenizer is
     # pinned only when they jointly bound the sequence.
