@@ -18,6 +18,7 @@ from halo.kernels.inkling2_fused import (
     fused_dual_rms_norm_cat,
     fused_dynamic_short_conv,
     fused_message_gate_mix,
+    fused_sigmoid_topk_router,
     fused_static_short_conv,
     inkling2_fused_enabled,
 )
@@ -49,6 +50,11 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     that weight at the run dtype (FSDP2 takes one dtype per shard group), so it is upcast at use."""
     flat = hidden_states.float().reshape(-1, self.hidden_dim)
     logits = F.linear(flat, self.weight.float())
+    if self.score_fn is torch.sigmoid:
+        weights, indices = fused_sigmoid_topk_router(
+            logits, self.e_score_correction_bias, self.top_k, self.routed_scaling_factor, _TOPK_WEIGHT_NORM_EPS
+        )
+        return logits, weights, indices
     scores = self.score_fn(logits)
     indices = torch.topk(scores + self.e_score_correction_bias, self.top_k, dim=-1, sorted=False).indices
     weights = scores.gather(1, indices)

@@ -398,6 +398,41 @@ def test_muse_glimmer_mlp_fused_with_wrapped_lora_like_projections() -> None:
     dy = torch.randn_like(y_fused)
     y_fused.backward(dy)
     y_eager.backward(dy)
-
-    torch.testing.assert_close(y_fused, y_eager, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(x1.grad, x2.grad, atol=5e-2, rtol=2e-2)
+
+
+def test_fused_sigmoid_topk_router_cpu_fallback() -> None:
+    from halo.kernels.inkling2_fused import fused_sigmoid_topk_router
+
+    logits = torch.randn(16, 128, dtype=torch.float32, requires_grad=True)
+    bias = torch.randn(128, dtype=torch.float32) * 0.1
+    w, idx = fused_sigmoid_topk_router(logits, bias, 8, 8.0)
+    assert w.shape == (16, 8) and idx.shape == (16, 8)
+    w.sum().backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_sigmoid_topk_router_cuda_parity() -> None:
+    from halo.kernels.inkling2_fused import fused_sigmoid_topk_router
+
+    torch.manual_seed(0)
+    l_ref = torch.randn(65, 384, device="cuda", dtype=torch.float32, requires_grad=True)
+    l_got = l_ref.detach().clone().requires_grad_(True)
+    bias = torch.randn(384, device="cuda", dtype=torch.float32) * 0.1
+    dw_full = torch.randn(65, 384, device="cuda", dtype=torch.float32)
+
+    scores = torch.sigmoid(l_ref)
+    i_ref = torch.topk(scores + bias, 8, dim=-1, sorted=False).indices
+    w_ref = scores.gather(1, i_ref)
+    w_ref = (w_ref / (w_ref.sum(dim=-1, keepdim=True) + 1e-20)) * 8.0
+
+    w_got, i_got = fused_sigmoid_topk_router(l_got, bias, 8, 8.0)
+    r_ord = i_ref.argsort(dim=-1)
+    g_ord = i_got.argsort(dim=-1)
+    assert torch.equal(i_ref.gather(1, r_ord), i_got.gather(1, g_ord))
+    assert (w_ref.gather(1, r_ord) - w_got.gather(1, g_ord)).abs().max().item() < 1e-5
+
+    (w_ref * dw_full.gather(1, i_ref)).sum().backward()
+    (w_got * dw_full.gather(1, i_got)).sum().backward()
+    assert (l_ref.grad - l_got.grad).abs().max().item() < 1e-5

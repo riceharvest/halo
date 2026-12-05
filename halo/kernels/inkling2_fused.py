@@ -1150,16 +1150,14 @@ def _static_short_conv_bwd_dw_kernel(
                 other=0.0,
             ).to(tl.float32)
             acc_w += tl.sum(tl.where(valid[:, None], g * x_lag, 0.0), axis=0)
-        if STORE_DB:
-            if lag == 0:
-                acc_b += tl.sum(tl.where(t_mask[:, None], g, 0.0), axis=0)
+        if STORE_DB and lag == 0:
+            acc_b += tl.sum(tl.where(t_mask[:, None], g, 0.0), axis=0)
         t0 += BLOCK_T
 
     if STORE_DW:
         tl.store(partial_w_ptr + (split_global * K + (K - 1 - lag)) * H + h_offs, acc_w, mask=h_mask)
-    if STORE_DB:
-        if lag == 0:
-            tl.store(partial_b_ptr + split_global * H + h_offs, acc_b, mask=h_mask)
+    if STORE_DB and lag == 0:
+        tl.store(partial_b_ptr + split_global * H + h_offs, acc_b, mask=h_mask)
 
 
 class _FusedStaticShortConv(torch.autograd.Function):
@@ -1341,3 +1339,177 @@ def fused_static_short_conv(
     if bias is not None:
         out = out + bias.float().view(1, 1, H)
     return ((out + residual) * scale).to(input_dtype)
+
+
+# ---------------------------------------------------------------------------
+# 6. Fused sigmoid + bias + top-k + gather + renorm + scale router
+# ---------------------------------------------------------------------------
+
+_ROUTER_MAX_EXPERTS = 1024
+_ROUTER_MAX_TOP_K = 16
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _sigmoid_topk_router_fwd_kernel(
+    logits_ptr,
+    bias_ptr,
+    weights_ptr,
+    indices_ptr,
+    sel_scores_ptr,
+    denom_ptr,
+    n_rows,
+    stride_l,
+    E: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    scale,
+    eps,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_E)
+    mask = offs < E
+    logits = tl.load(logits_ptr + row * stride_l + offs, mask=mask, other=0.0).to(tl.float32)
+    bias = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    scores = tl.sigmoid(logits)
+    biased = tl.where(mask, scores + bias, -float("inf"))
+
+    score_sum = 0.0
+    for k in tl.static_range(TOP_K):
+        idx = tl.argmax(biased, axis=0)
+        sel = tl.sum(tl.where(offs == idx, scores, 0.0), axis=0)
+        biased = tl.where(offs == idx, -float("inf"), biased)
+        tl.store(indices_ptr + row * TOP_K + k, idx.to(tl.int64))
+        tl.store(sel_scores_ptr + row * TOP_K + k, sel)
+        score_sum += sel
+
+    denom = score_sum + eps
+    tl.store(denom_ptr + row, denom)
+    inv_denom_scale = scale / denom
+    k_offs = tl.arange(0, BLOCK_K)
+    k_mask = k_offs < TOP_K
+    sel_all = tl.load(sel_scores_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0)
+    tl.store(weights_ptr + row * TOP_K + k_offs, sel_all * inv_denom_scale, mask=k_mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _sigmoid_topk_router_bwd_kernel(
+    dweights_ptr,
+    indices_ptr,
+    sel_scores_ptr,
+    denom_ptr,
+    dlogits_ptr,
+    n_rows,
+    stride_dl,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    scale,
+):
+    row = tl.program_id(0).to(tl.int64)
+    k_offs = tl.arange(0, BLOCK_K)
+    k_mask = k_offs < TOP_K
+    dw = tl.load(dweights_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+    s = tl.load(sel_scores_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+    idx = tl.load(indices_ptr + row * TOP_K + k_offs, mask=k_mask, other=0).to(tl.int64)
+    denom = tl.load(denom_ptr + row).to(tl.float32)
+
+    dot_dws = tl.sum(dw * s, axis=0)
+    inv_denom = 1.0 / denom
+    ds = scale * (dw * inv_denom - dot_dws * (inv_denom * inv_denom))
+    dl = ds * s * (1.0 - s)
+    tl.store(dlogits_ptr + row * stride_dl + idx, dl, mask=k_mask)
+
+
+class _FusedSigmoidTopKRouter(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        logits: torch.Tensor,
+        bias: torch.Tensor,
+        top_k: int,
+        routed_scaling_factor: float,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_rows, E = logits.shape
+        BLOCK_E = triton.next_power_of_2(E)
+        BLOCK_K = triton.next_power_of_2(top_k)
+        weights = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
+        indices = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.int64)
+        sel_scores = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
+        denom = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
+
+        _sigmoid_topk_router_fwd_kernel[(n_rows,)](
+            logits,
+            bias,
+            weights,
+            indices,
+            sel_scores,
+            denom,
+            n_rows,
+            logits.stride(0),
+            E=E,
+            TOP_K=top_k,
+            BLOCK_E=BLOCK_E,
+            BLOCK_K=BLOCK_K,
+            scale=float(routed_scaling_factor),
+            eps=float(eps),
+            num_warps=1 if BLOCK_E <= 128 else (2 if BLOCK_E <= 256 else 4),
+        )
+        ctx.save_for_backward(indices, sel_scores, denom)
+        ctx.top_k = top_k
+        ctx.E = E
+        ctx.logits_dtype = logits.dtype
+        ctx.scale = float(routed_scaling_factor)
+        ctx.mark_non_differentiable(indices)
+        return weights, indices
+
+    @staticmethod
+    def backward(ctx, dweights: torch.Tensor, dindices: torch.Tensor | None):
+        indices, sel_scores, denom = ctx.saved_tensors
+        n_rows = indices.shape[0]
+        dlogits = torch.zeros((n_rows, ctx.E), device=indices.device, dtype=ctx.logits_dtype)
+        if n_rows > 0:
+            BLOCK_K = triton.next_power_of_2(ctx.top_k)
+            _sigmoid_topk_router_bwd_kernel[(n_rows,)](
+                dweights.contiguous(),
+                indices,
+                sel_scores,
+                denom,
+                dlogits,
+                n_rows,
+                dlogits.stride(0),
+                TOP_K=ctx.top_k,
+                BLOCK_K=BLOCK_K,
+                scale=ctx.scale,
+                num_warps=1,
+            )
+        return dlogits, None, None, None, None
+
+
+def fused_sigmoid_topk_router(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    top_k: int,
+    routed_scaling_factor: float,
+    eps: float = 1e-20,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``sigmoid(logits)``, ``bias``-steered top-k, gather, renormalization, and ``routed_scaling_factor``."""
+    E = logits.shape[-1]
+    if (
+        inkling2_fused_enabled()
+        and logits.is_cuda
+        and bias.is_cuda
+        and logits.dim() == 2
+        and bias.dim() == 1
+        and bias.shape[0] == E
+        and 1 <= E <= _ROUTER_MAX_EXPERTS
+        and 1 <= top_k <= min(E, _ROUTER_MAX_TOP_K)
+        and logits.shape[0] > 0
+    ):
+        return _FusedSigmoidTopKRouter.apply(logits, bias, int(top_k), float(routed_scaling_factor), float(eps))
+
+    scores = torch.sigmoid(logits)
+    indices = torch.topk(scores + bias, top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, indices)
+    weights = weights / (weights.sum(dim=-1, keepdim=True) + eps)
+    return weights * routed_scaling_factor, indices
