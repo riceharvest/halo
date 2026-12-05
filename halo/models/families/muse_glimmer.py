@@ -1,16 +1,4 @@
-"""Fused elementwise and GLU kernels for Muse Glimmer, applied even when `use_liger_kernel: false`.
-
-Replaces the stock unfused PyTorch forwards on CUDA (for non-fp64 inputs) while keeping CPU/fp64 on upstream's
-exact implementation:
-- `MuseGlimmerTextCenteredRMSNorm`: Triton centered RMSNorm (`offset=1.0`, FP32 variance & weight multiply,
-  skipping `dW` allocation/reduction when `weight.requires_grad` is False under LoRA).
-- `MuseGlimmerRMSNorm`: PyTorch fused `F.rms_norm` for weightless Q/K/embed norms and weighted final norm.
-- `MuseGlimmerTextMLP`: Triton fused SwiGLU (`halo.kernels.fused_glu`), with packed `[gate | up]` GEMM when
-  `gate_proj`/`up_proj` are plain `nn.Linear` layers and separate projections under PEFT LoRA.
-- `apply_rotary_pos_emb`: Liger's fused rotary kernel when `liger_kernel` is available.
-
-Idempotent; `HALO_MUSE_GLIMMER_KERNELS=0` leaves upstream's classes as they are.
-"""
+"""Fused Triton/PyTorch kernels for Muse Glimmer (centered RMSNorm, RMSNorm, packed SwiGLU, RoPE)."""
 
 from __future__ import annotations
 

@@ -323,31 +323,20 @@ def packed_glu_linear_enabled() -> bool:
 
 
 class _PackedGateUpLinear(torch.autograd.Function):
-    """Fused ``[gate | up]`` linear projection over two separate ``nn.Linear`` weights ``[I, H]`` without retaining
-    the concatenated ``[2I, H]`` weight buffer across forward and backward."""
-
     @staticmethod
     def forward(ctx, x: torch.Tensor, gate_w: torch.Tensor, up_w: torch.Tensor) -> torch.Tensor:
-        orig_x_dtype, orig_gw_dtype, orig_uw_dtype = x.dtype, gate_w.dtype, up_w.dtype
+        orig_dtypes = (x.dtype, gate_w.dtype, up_w.dtype)
         if torch.is_autocast_enabled(x.device.type):
-            compute_dtype = torch.get_autocast_dtype(x.device.type)
-            x_c = x.to(compute_dtype)
-            gw_c = gate_w.to(compute_dtype)
-            uw_c = up_w.to(compute_dtype)
+            dt = torch.get_autocast_dtype(x.device.type)
+            x_c, gw_c, uw_c = x.to(dt), gate_w.to(dt), up_w.to(dt)
         else:
             x_c, gw_c, uw_c = x, gate_w, up_w
-
-        w_cat = torch.cat((gw_c, uw_c), dim=0)
-        out = torch.nn.functional.linear(x_c, w_cat)
-
+        out = torch.nn.functional.linear(x_c, torch.cat((gw_c, uw_c), dim=0))
         need_x, need_gw, need_uw = ctx.needs_input_grad
         ctx.save_for_backward(
-            x_c if (need_gw or need_uw) else None,
-            gate_w if need_x else None,
-            up_w if need_x else None,
+            x_c if (need_gw or need_uw) else None, gate_w if need_x else None, up_w if need_x else None
         )
-        ctx.orig_dtypes = (orig_x_dtype, orig_gw_dtype, orig_uw_dtype)
-        ctx.gate_out_features = gate_w.shape[0]
+        ctx.orig_dtypes, ctx.gate_out_features = orig_dtypes, gate_w.shape[0]
         return out
 
     @staticmethod
@@ -355,64 +344,51 @@ class _PackedGateUpLinear(torch.autograd.Function):
         x_c, gate_w, up_w = ctx.saved_tensors
         orig_x_dtype, orig_gw_dtype, orig_uw_dtype = ctx.orig_dtypes
         need_x, need_gw, need_uw = ctx.needs_input_grad
-
         grad_x = grad_gw = grad_uw = None
         g_dtype = grad_out.dtype
-
         if need_x:
-            w_cat = torch.cat((gate_w.to(g_dtype), up_w.to(g_dtype)), dim=0)
-            grad_x = torch.matmul(grad_out, w_cat)
-            if grad_x.dtype != orig_x_dtype:
-                grad_x = grad_x.to(orig_x_dtype)
-
+            grad_x = torch.matmul(grad_out, torch.cat((gate_w.to(g_dtype), up_w.to(g_dtype)), dim=0)).to(orig_x_dtype)
         if need_gw or need_uw:
-            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
-            x_2d = x_c.to(g_dtype).reshape(-1, x_c.shape[-1])
-            mid = ctx.gate_out_features
+            go_2d, x_2d, mid = (
+                grad_out.reshape(-1, grad_out.shape[-1]),
+                x_c.to(g_dtype).reshape(-1, x_c.shape[-1]),
+                ctx.gate_out_features,
+            )
             if need_gw and need_uw:
-                grad_w_cat = torch.matmul(go_2d.transpose(0, 1), x_2d)
-                grad_gw = grad_w_cat[:mid]
-                grad_uw = grad_w_cat[mid:]
+                grad_w = torch.matmul(go_2d.transpose(0, 1), x_2d)
+                grad_gw, grad_uw = grad_w[:mid], grad_w[mid:]
             elif need_gw:
                 grad_gw = torch.matmul(go_2d[:, :mid].transpose(0, 1), x_2d)
             else:
                 grad_uw = torch.matmul(go_2d[:, mid:].transpose(0, 1), x_2d)
-
-            if grad_gw is not None and grad_gw.dtype != orig_gw_dtype:
+            if grad_gw is not None:
                 grad_gw = grad_gw.to(orig_gw_dtype)
-            if grad_uw is not None and grad_uw.dtype != orig_uw_dtype:
+            if grad_uw is not None:
                 grad_uw = grad_uw.to(orig_uw_dtype)
-
         return grad_x, grad_gw, grad_uw
 
 
 def packed_gate_up_linear(x: torch.Tensor, gate_weight: torch.Tensor, up_weight: torch.Tensor) -> torch.Tensor:
-    """Compute ``[F.linear(x, gate_weight) | F.linear(x, up_weight)]`` as a single packed GEMM."""
     return _PackedGateUpLinear.apply(x, gate_weight, up_weight)
 
 
 def can_pack_gate_up(gate_proj: torch.nn.Module, up_proj: torch.nn.Module, glu_mul: object) -> bool:
-    """True when ``gate_proj`` and ``up_proj`` are plain, bias-free, hook-free ``nn.Linear`` layers with matching
-    plain-tensor weights that can share a single packed ``[gate | up]`` GEMM and in-place :meth:`GluCombine.packed`."""
     if not (packed_glu_linear_enabled() and isinstance(glu_mul, GluCombine)):
         return False
     if type(gate_proj) is not torch.nn.Linear or type(up_proj) is not torch.nn.Linear:
         return False
     if gate_proj.bias is not None or up_proj.bias is not None:
         return False
-    if (
-        gate_proj._forward_hooks
-        or up_proj._forward_hooks
-        or gate_proj._forward_pre_hooks
-        or up_proj._forward_pre_hooks
-    ):
+    if any(getattr(m, a) for m in (gate_proj, up_proj) for a in ("_forward_hooks", "_forward_pre_hooks")):
         return False
-    gate_w, up_w = gate_proj.weight, up_proj.weight
-    if not gate_w.is_cuda:
-        return False
-    if type(gate_w.data) is not torch.Tensor or type(up_w.data) is not torch.Tensor:
-        return False
-    return gate_w.shape == up_w.shape and gate_w.device == up_w.device
+    gw, uw = gate_proj.weight, up_proj.weight
+    return (
+        gw.is_cuda
+        and type(gw.data) is torch.Tensor
+        and type(uw.data) is torch.Tensor
+        and gw.shape == uw.shape
+        and gw.device == uw.device
+    )
 
 
 @dataclass(frozen=True)
@@ -475,7 +451,11 @@ class GluCombine:
         if self.activation == _SOFTCAPPED_SILU:
             g = gate.float()
             u = up.float()
-            return ((self.alpha * torch.tanh(g / self.alpha)) * torch.sigmoid(g) * (self.limit * torch.tanh(u / self.limit))).to(gate.dtype)
+            return (
+                (self.alpha * torch.tanh(g / self.alpha))
+                * torch.sigmoid(g)
+                * (self.limit * torch.tanh(u / self.limit))
+            ).to(gate.dtype)
         if self.up_plus_one:
             return gptoss_glu_eager(gate, up, self.alpha, self.limit)
         if self.clamp_activated:

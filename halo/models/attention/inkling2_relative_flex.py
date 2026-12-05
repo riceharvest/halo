@@ -295,17 +295,30 @@ class _FarFA4WithLSEGrad(torch.autograd.Function):
         return dq, dk, dv, None, None, None
 
 
-def _fa4_attention_forward(query, key, value, scale: float, shift: int) -> tuple[torch.Tensor, torch.Tensor]:
-    interface = importlib.import_module("flash_attn.cute.interface")
+def _far_qkv(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, shift: int):
     kept = key.shape[2] - shift
-    out_far, lse_far, *_ = interface._flash_attn_fwd(
+    return (
         query[:, :, shift:].transpose(1, 2).contiguous(),
         key[:, :, :kept].transpose(1, 2).contiguous(),
         value[:, :, :kept].transpose(1, 2).contiguous(),
-        softmax_scale=scale,
-        causal=True,
-        return_lse=True,
+        kept,
     )
+
+
+def _pad_far_grads(dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor, shift: int, kv_len: int):
+    return (
+        torch.nn.functional.pad(dq.transpose(1, 2), (0, 0, shift, 0)),
+        torch.nn.functional.pad(dk.transpose(1, 2), (0, 0, 0, kv_len - dk.shape[1])),
+        torch.nn.functional.pad(dv.transpose(1, 2), (0, 0, 0, kv_len - dv.shape[1])),
+        None,
+        None,
+    )
+
+
+def _fa4_attention_forward(query, key, value, scale: float, shift: int) -> tuple[torch.Tensor, torch.Tensor]:
+    interface = importlib.import_module("flash_attn.cute.interface")
+    q_f, k_f, v_f, _ = _far_qkv(query, key, value, shift)
+    out_far, lse_far, *_ = interface._flash_attn_fwd(q_f, k_f, v_f, softmax_scale=scale, causal=True, return_lse=True)
     return (
         torch.nn.functional.pad(out_far.transpose(1, 2), (0, 0, shift, 0)).contiguous(),
         torch.nn.functional.pad(lse_far, (shift, 0), value=float("-inf")).contiguous(),
@@ -314,11 +327,11 @@ def _fa4_attention_forward(query, key, value, scale: float, shift: int) -> tuple
 
 def _fa4_attention_backward(query, key, value, out, lse, dout, dlse, scale: float, shift: int):
     interface = importlib.import_module("flash_attn.cute.interface")
-    kept = key.shape[2] - shift
+    q_f, k_f, v_f, _ = _far_qkv(query, key, value, shift)
     dq, dk, dv = interface._flash_attn_bwd(
-        query[:, :, shift:].transpose(1, 2).contiguous(),
-        key[:, :, :kept].transpose(1, 2).contiguous(),
-        value[:, :, :kept].transpose(1, 2).contiguous(),
+        q_f,
+        k_f,
+        v_f,
         out[:, :, shift:].transpose(1, 2).contiguous(),
         dout[:, :, shift:].transpose(1, 2).contiguous(),
         lse[:, :, shift:].contiguous(),
@@ -326,45 +339,19 @@ def _fa4_attention_backward(query, key, value, out, lse, dout, dlse, scale: floa
         causal=True,
         dlse=dlse[:, :, shift:].contiguous(),
     )
-    return (
-        torch.nn.functional.pad(dq.transpose(1, 2), (0, 0, shift, 0)),
-        torch.nn.functional.pad(dk.transpose(1, 2), (0, 0, 0, key.shape[2] - kept)),
-        torch.nn.functional.pad(dv.transpose(1, 2), (0, 0, 0, value.shape[2] - kept)),
-    )
+    return _pad_far_grads(dq, dk, dv, shift, key.shape[2])[:3]
 
 
 class _FarFA3WithLSEGrad(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query, key, value, scale: float, shift: int):
         fa3 = importlib.import_module("flash_attn_interface")
-        kept = key.shape[2] - shift
-        q_far = query[:, :, shift:].transpose(1, 2).contiguous()
-        k_far = key[:, :, :kept].transpose(1, 2).contiguous()
-        v_far = value[:, :, :kept].transpose(1, 2).contiguous()
+        q_far, k_far, v_far, _ = _far_qkv(query, key, value, shift)
         out_far, lse_far, *_ = fa3._flash_attn_forward(
             q_far,
             k_far,
             v_far,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            *((None,) * 20),
             scale,
             causal=True,
             window_size_left=-1,
@@ -400,12 +387,7 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
             v_far,
             out_adj,
             lse_far,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            *((None,) * 6),
             dq,
             dk,
             dv,
@@ -417,13 +399,7 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
             False,
             0,
         )
-        return (
-            torch.nn.functional.pad(dq.transpose(1, 2), (0, 0, shift, 0)),
-            torch.nn.functional.pad(dk.transpose(1, 2), (0, 0, 0, ctx.kv_len - k_far.shape[1])),
-            torch.nn.functional.pad(dv.transpose(1, 2), (0, 0, 0, ctx.kv_len - v_far.shape[1])),
-            None,
-            None,
-        )
+        return _pad_far_grads(dq, dk, dv, shift, ctx.kv_len)
 
 
 def _merge_region_softmax(
