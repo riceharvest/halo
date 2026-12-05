@@ -31,6 +31,7 @@ from halo.models.gradient_checkpointing_plan import (
     candidate_policies,
     checkpointed_pass_count,
     fingerprint_mismatches,
+    ledger_would_install,
     passes_vector,
     plan_budget_bytes,
     plan_layers,
@@ -41,7 +42,6 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_adaptive_unchecked_layers,
     resolve_policy,
 )
-from halo.models.recompute_ledger import ledger_would_install
 from halo.runtime.consensus import (
     DeferredRankFailure,
     barrier_on_exit,

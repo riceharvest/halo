@@ -2,7 +2,6 @@
 module."""
 
 import logging
-from collections.abc import Callable
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -42,7 +41,16 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
-from halo.models.gradient_checkpointing_plan import plan_passes
+from halo.models.gradient_checkpointing_plan import (
+    apply_recompute_ledger,
+    auto_ledger_budget_bytes,
+    auto_ledger_layer_cap,
+    plan_ledger,
+    plan_passes,
+    recompute_ledger_budget_bytes,
+    recompute_ledger_mode,
+    visit_price,
+)
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -54,15 +62,6 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
-from halo.models.recompute_ledger import (
-    recompute_ledger_budget_bytes,
-    recompute_ledger_mode,
-    apply_recompute_ledger,
-    auto_ledger_budget_bytes,
-    auto_ledger_layer_cap,
-    plan_ledger,
-    visit_price,
-)
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -71,7 +70,6 @@ from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
-    get_global_world_size,
     is_global_main_process,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp

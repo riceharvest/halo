@@ -268,8 +268,7 @@ import torch.nn as nn
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.models.families.muse_glimmer import centered_rms_norm
-from halo.models.families.muse_glimmer import _PATCHED_ATTR, apply_muse_glimmer_patches
+from halo.models.families.muse_glimmer import _PATCHED_ATTR, apply_muse_glimmer_patches, centered_rms_norm
 
 
 def _tiny_text_config() -> MuseGlimmerTextConfig:

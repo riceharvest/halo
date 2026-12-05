@@ -888,17 +888,13 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         assert configure_balancing_and_build_callbacks(
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "adaptive": False}
+        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "adaptive": False}
-        # The adaptive policy measures its own plan and skips the run instead of refusing it.
-        args.gradient_checkpointing_plan = "adaptive"
-        configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "adaptive": True}
+        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
-        assert build.call_count == 3
+        assert build.call_count == 2
 
 
 class _Stop(Exception):
@@ -932,18 +928,7 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
         captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
         raise _Stop
 
-    no_op = {
-        name: mock.DEFAULT
-        for name in (
-            "reject_multi_document_rows",
-            "reject_unsupported_vlm_sft_options",
-            "install_resolved_tokenizer",
-            "apply_text_path_padding_side",
-            "apply_vision_options",
-            "log_model_info",
-            "log_script_dataset_examples",
-        )
-    }
+    no_op = dict.fromkeys(("reject_multi_document_rows", "reject_unsupported_vlm_sft_options", "install_resolved_tokenizer", "apply_text_path_padding_side", "apply_vision_options", "log_model_info", "log_script_dataset_examples"), mock.DEFAULT)
     data = (dataset["train"], dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),
