@@ -1432,33 +1432,36 @@ def _sigmoid_topk_router_fwd_kernel(
     TOP_K: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
     scale,
     eps,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_E)
-    mask = offs < E
-    logits = tl.load(logits_ptr + row * stride_l + offs, mask=mask, other=0.0).to(tl.float32)
-    bias = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = row_offs < n_rows
+    col_offs = tl.arange(0, BLOCK_E)
+    col_mask = col_offs < E
+    mask_2d = row_mask[:, None] & col_mask[None, :]
+    logits = tl.load(logits_ptr + row_offs[:, None] * stride_l + col_offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+    bias = tl.load(bias_ptr + col_offs, mask=col_mask, other=0.0).to(tl.float32)
     scores = tl.sigmoid(logits)
-    biased = tl.where(mask, scores + bias, -float("inf"))
+    biased = tl.where(mask_2d, scores + bias[None, :], -float("inf"))
 
-    score_sum = 0.0
+    score_sum = tl.zeros((ROWS_PER_CTA,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
-        idx = tl.argmax(biased, axis=0)
-        sel = tl.sum(tl.where(offs == idx, scores, 0.0), axis=0)
-        biased = tl.where(offs == idx, -float("inf"), biased)
-        tl.store(indices_ptr + row * TOP_K + k, idx.to(tl.int64))
-        tl.store(sel_scores_ptr + row * TOP_K + k, sel)
+        idx = tl.argmax(biased, axis=1)
+        sel = tl.sum(tl.where(col_offs[None, :] == idx[:, None], scores, 0.0), axis=1)
+        biased = tl.where(col_offs[None, :] == idx[:, None], -float("inf"), biased)
+        tl.store(indices_ptr + row_offs * TOP_K + k, idx.to(tl.int64), mask=row_mask)
+        tl.store(sel_scores_ptr + row_offs * TOP_K + k, sel, mask=row_mask)
         score_sum += sel
 
     denom = score_sum + eps
-    tl.store(denom_ptr + row, denom)
+    tl.store(denom_ptr + row_offs, denom, mask=row_mask)
     inv_denom_scale = scale / denom
     k_offs = tl.arange(0, BLOCK_K)
-    k_mask = k_offs < TOP_K
-    sel_all = tl.load(sel_scores_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0)
-    tl.store(weights_ptr + row * TOP_K + k_offs, sel_all * inv_denom_scale, mask=k_mask)
+    k_mask = row_mask[:, None] & (k_offs[None, :] < TOP_K)
+    sel_all = tl.load(sel_scores_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0.0)
+    tl.store(weights_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], sel_all * inv_denom_scale[:, None], mask=k_mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -1472,21 +1475,23 @@ def _sigmoid_topk_router_bwd_kernel(
     stride_dl,
     TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
     scale,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = row_offs < n_rows
     k_offs = tl.arange(0, BLOCK_K)
-    k_mask = k_offs < TOP_K
-    dw = tl.load(dweights_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-    s = tl.load(sel_scores_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-    idx = tl.load(indices_ptr + row * TOP_K + k_offs, mask=k_mask, other=0).to(tl.int64)
-    denom = tl.load(denom_ptr + row).to(tl.float32)
+    k_mask = row_mask[:, None] & (k_offs[None, :] < TOP_K)
+    dw = tl.load(dweights_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0.0).to(tl.float32)
+    s = tl.load(sel_scores_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0.0).to(tl.float32)
+    idx = tl.load(indices_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0).to(tl.int64)
+    denom = tl.load(denom_ptr + row_offs, mask=row_mask, other=1.0).to(tl.float32)
 
-    dot_dws = tl.sum(dw * s, axis=0)
+    dot_dws = tl.sum(dw * s, axis=1)
     inv_denom = 1.0 / denom
-    ds = scale * (dw * inv_denom - dot_dws * (inv_denom * inv_denom))
+    ds = scale * (dw * inv_denom[:, None] - dot_dws[:, None] * (inv_denom * inv_denom)[:, None])
     dl = ds * s * (1.0 - s)
-    tl.store(dlogits_ptr + row * stride_dl + idx, dl, mask=k_mask)
+    tl.store(dlogits_ptr + row_offs[:, None] * stride_dl + idx, dl, mask=k_mask)
 
 
 class _FusedSigmoidTopKRouter(torch.autograd.Function):
@@ -1502,12 +1507,13 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         n_rows, E = logits.shape
         BLOCK_E = triton.next_power_of_2(E)
         BLOCK_K = triton.next_power_of_2(top_k)
+        ROWS_PER_CTA = 4
         weights = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
         indices = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.int64)
         sel_scores = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
         denom = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
 
-        _sigmoid_topk_router_fwd_kernel[(n_rows,)](
+        _sigmoid_topk_router_fwd_kernel[(triton.cdiv(n_rows, ROWS_PER_CTA),)](
             logits,
             bias,
             weights,
@@ -1520,9 +1526,10 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
             TOP_K=top_k,
             BLOCK_E=BLOCK_E,
             BLOCK_K=BLOCK_K,
+            ROWS_PER_CTA=ROWS_PER_CTA,
             scale=float(routed_scaling_factor),
             eps=float(eps),
-            num_warps=1 if BLOCK_E <= 128 else (2 if BLOCK_E <= 256 else 4),
+            num_warps=4,
         )
         ctx.save_for_backward(indices, sel_scores, denom)
         ctx.top_k = top_k
@@ -1539,7 +1546,8 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         dlogits = torch.zeros((n_rows, ctx.E), device=indices.device, dtype=ctx.logits_dtype)
         if n_rows > 0:
             BLOCK_K = triton.next_power_of_2(ctx.top_k)
-            _sigmoid_topk_router_bwd_kernel[(n_rows,)](
+            ROWS_PER_CTA = 4
+            _sigmoid_topk_router_bwd_kernel[(triton.cdiv(n_rows, ROWS_PER_CTA),)](
                 dweights.contiguous(),
                 indices,
                 sel_scores,
@@ -1549,8 +1557,9 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
                 dlogits.stride(0),
                 TOP_K=ctx.top_k,
                 BLOCK_K=BLOCK_K,
+                ROWS_PER_CTA=ROWS_PER_CTA,
                 scale=ctx.scale,
-                num_warps=1,
+                num_warps=4,
             )
         return dlogits, None, None, None, None
 
