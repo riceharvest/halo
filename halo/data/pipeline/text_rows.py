@@ -1,9 +1,11 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+from array import array
 from collections.abc import Callable
 from typing import Any
 
+import pyarrow as pa
 from datasets import Features, List, Value
 from transformers import PreTrainedTokenizer
 
@@ -165,7 +167,8 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     packed: bool = False,
-) -> Callable[[dict[str, list]], dict[str, list]]:
+    return_arrow: bool = False,
+) -> Callable[[dict[str, list]], dict[str, list] | pa.Table]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries. A
     document whose text is empty or not a string, or whose ids come out empty, is left out of the batch, so no filter
     pass follows the map. ``packed`` leaves the overflow to the packing strategy (``bfd_split`` keeps it, ``bfd`` drops
@@ -177,12 +180,42 @@ def build_text_batch_processor(
     add_eos = append_eos and eos_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - 1 if add_eos else max_length
+    # Warm the tokenizer's piece-cache state before fork so worker processes inherit it via CoW.
+    encode_text_documents(tokenizer, [])
+    arrow_schema = (PACKED_TEXT_FEATURES if packed else TEXT_BATCH_FEATURES).arrow_schema
 
-    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+    def process_batch(batch: dict[str, list]) -> dict[str, list] | pa.Table:
         # A missing column drops every document, for the caller's all-dropped refusal to name the field.
         documents = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
+        encoded = encode_text_documents(tokenizer, documents)
+        if return_arrow:
+            offsets = array("i", [0])
+            values = array("i")
+            pos = 0
+            for ids in encoded:
+                n = len(ids)
+                if not packed and n > cap:
+                    ids = ids[:cap]
+                    n = cap
+                if add_eos:
+                    values.extend(ids)
+                    values.append(eos_id)
+                    pos += n + 1
+                    offsets.append(pos)
+                elif n > 0:
+                    values.extend(ids)
+                    pos += n
+                    offsets.append(pos)
+            offsets_arr = pa.array(offsets, type=pa.int32())
+            ids_arr = pa.ListArray.from_arrays(offsets_arr, pa.array(values, type=pa.int32()))
+            if packed:
+                return pa.Table.from_arrays([ids_arr], schema=arrow_schema)
+            mask_values = pa.Array.from_buffers(pa.int8(), pos, [None, pa.py_buffer(b"\x01" * pos)])
+            mask_arr = pa.ListArray.from_arrays(offsets_arr, mask_values)
+            return pa.Table.from_arrays([ids_arr, mask_arr], schema=arrow_schema)
+
         kept = []
-        for ids in encode_text_documents(tokenizer, documents):
+        for ids in encoded:
             if not packed and len(ids) > cap:
                 ids = ids[:cap]
             # The encode hands back a list of its own, so the terminator is appended rather than copied around one.

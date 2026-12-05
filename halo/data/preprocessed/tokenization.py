@@ -250,6 +250,7 @@ def tokenize_dataset(
                 text_field=config.text_field,
                 append_eos=config.append_eos,
                 packed=config.pack_sequences,
+                return_arrow=True,
             ),
             batched=True,
             features=PACKED_TEXT_FEATURES if config.pack_sequences else TEXT_BATCH_FEATURES,
