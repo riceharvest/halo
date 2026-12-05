@@ -563,12 +563,9 @@ class DistributedTrainerMixin(
         max_length = getattr(self.args, "max_length", None)
         batch_size = max(1, int(getattr(self.args, "per_device_train_batch_size", 1) or 1))
         tokens = int(max_length) * batch_size if max_length else 0
-        if not max_length or (not forced and tokens < 24576):
+        if not max_length:
             if not forced:
-                logger.info(
-                    f"  Recompute ledger stays off: batch_tokens={tokens!r} "
-                    f"(max_length={max_length!r}, batch_size={batch_size}; < 24576 runs unthrottled)"
-                )
+                logger.info(f"  Recompute ledger stays off: max_length={max_length!r} (batch_size={batch_size})")
                 return
             raise ValueError(
                 f"HALO_RECOMPUTE_LEDGER prices a visit at the micro-step's token count, and max_length reached the "
