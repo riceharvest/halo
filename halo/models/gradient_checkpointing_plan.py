@@ -334,14 +334,13 @@ def apply_checkpointing_mask(model: torch.nn.Module, unchecked_layers: set[int])
 import contextlib
 import functools
 import logging
+import os
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-import os
 
 def recompute_ledger_mode() -> str:
     raw = (os.environ.get("HALO_RECOMPUTE_LEDGER") or "").strip().lower()

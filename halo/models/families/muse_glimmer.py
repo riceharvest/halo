@@ -19,13 +19,11 @@ import logging
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
-
-import os
-import triton
-import triton.language as tl
 
 _CENTERED_RMS_NORM_ENABLED = env_flag("HALO_CENTERED_RMS_NORM", True)
 _MAX_FUSED_SIZE = 65536

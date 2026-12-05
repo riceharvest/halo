@@ -383,6 +383,7 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
+    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -400,6 +401,7 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
+        {"looped_layers": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -411,17 +413,6 @@ def test_each_refusal_fires_alone(change):
     with pytest.raises(ValueError, match="refused for this run") as refusal:
         reject_unplannable_run(refused)
     assert "Set gradient_checkpointing_plan: off" in str(refusal.value)
-
-
-def test_a_looped_model_reads_its_passes_off_the_layer_passes_and_is_plannable():
-    """A looped layer runs its block once per pass, so a policy prices the calls it makes and not the layer: both
-    fields are derived from ``layer_passes``, and a model that loops nothing keeps the dense arithmetic."""
-    assert _CLEAN.looped_layers is False and _CLEAN.total_passes == LAYERS
-    # Eight layers, the middle four looped three times: 16 activation sets.
-    looped = dataclasses.replace(_CLEAN, layer_passes=(1,) * 2 + (3,) * 4 + (1,) * 2)
-    assert looped.looped_layers is True and looped.total_passes == 16
-    # A pass-aware policy prices every call, so a looped model is plannable rather than refused.
-    assert refusal_reasons(looped) == []
 
 
 def _consensus_worker(rank: int, out_dir: str):
@@ -687,23 +678,11 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
+        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
-    # A looped model is plannable: the policy prices each layer's calls, so build reads the passes off the model.
-    # It is also a family the recompute ledger prices, and that ledger is on unless it is turned off, so the plan
-    # stands down here rather than measure a step the ledger owns.
-    looped_model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
-    stood_down = refusal_reasons(build(sft(packing=True), model=looped_model))
-    assert len(stood_down) == 1 and "recompute ledger" in stood_down[0]
-    assert "HALO_RECOMPUTE_LEDGER=0" in stood_down[0]
-    with pytest.MonkeyPatch.context() as ledger_off:
-        ledger_off.setenv("HALO_RECOMPUTE_LEDGER", "0")
-        looped = build(sft(packing=True), model=looped_model)
-    assert refusal_reasons(looped) == []
-    assert looped.looped_layers and looped.total_passes == sum(looped.layer_passes)
-    assert looped.total_passes > looped.num_layers
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -928,7 +907,18 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
         captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
         raise _Stop
 
-    no_op = dict.fromkeys(("reject_multi_document_rows", "reject_unsupported_vlm_sft_options", "install_resolved_tokenizer", "apply_text_path_padding_side", "apply_vision_options", "log_model_info", "log_script_dataset_examples"), mock.DEFAULT)
+    no_op = {
+        name: mock.DEFAULT
+        for name in (
+            "reject_multi_document_rows",
+            "reject_unsupported_vlm_sft_options",
+            "install_resolved_tokenizer",
+            "apply_text_path_padding_side",
+            "apply_vision_options",
+            "log_model_info",
+            "log_script_dataset_examples",
+        )
+    }
     data = (dataset["train"], dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),

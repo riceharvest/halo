@@ -441,3 +441,24 @@ def test_fused_sigmoid_topk_router_cuda_parity() -> None:
     (w_ref * dw_full.gather(1, i_ref)).sum().backward()
     (w_got * dw_full.gather(1, i_got)).sum().backward()
     assert (l_ref.grad - l_got.grad).abs().max().item() < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_block_attn_residual_pair_cuda_parity() -> None:
+    from halo.kernels.inkling2_fused import fused_block_attn_residual, fused_block_attn_residual_pair
+
+    torch.manual_seed(0)
+    b1 = torch.randn(1, 64, 4, 2304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    p1 = torch.randn(1, 64, 2304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q1 = torch.randn(3, 2304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    b2, p2, q2 = (t.detach().clone().requires_grad_(True) for t in (b1, p1, q1))
+    dy = torch.randn(1, 64, 3, 2304, device="cuda", dtype=torch.float32)
+
+    y_ref = fused_block_attn_residual(torch.cat([b1, p1.unsqueeze(-2)], dim=-2), q1, 1e-6)
+    y_got = fused_block_attn_residual_pair(b2, p2, q2, 1e-6)
+    assert (y_ref - y_got).abs().max().item() < 1e-5
+    y_ref.backward(dy)
+    y_got.backward(dy)
+    assert (b1.grad - b2.grad).abs().max().item() < 1e-3
+    assert (p1.grad - p2.grad).abs().max().item() < 1e-3
+    assert (q1.grad - q2.grad).abs().max().item() < 1e-2

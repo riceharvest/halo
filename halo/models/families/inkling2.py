@@ -15,6 +15,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.kernels.inkling2_fused import (
     fused_block_attn_residual,
+    fused_block_attn_residual_pair,
     fused_dual_rms_norm_cat,
     fused_dynamic_short_conv,
     fused_message_gate_mix,
@@ -68,11 +69,12 @@ def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Ten
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states via :func:`fused_block_attn_residual` without materialising
-    an fp32 ``[B, S, K, H]`` tensor or launching fp32 GEMM/GEMV kernels."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
-    queries = self.query.view(-1, stacked_states.shape[-1])
-    return fused_block_attn_residual(stacked_states, queries, getattr(self.norm, "eps", 1.0e-6)).unbind(-2)
+    """Each position's queries attend over its block states via :func:`fused_block_attn_residual_pair` without
+    ``torch.cat`` or materialising an fp32 ``[B, S, K, H]`` tensor."""
+    queries = self.query.view(-1, block_states.shape[-1])
+    return fused_block_attn_residual_pair(
+        block_states, partial_block_states, queries, getattr(self.norm, "eps", 1.0e-6)
+    ).unbind(-2)
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:

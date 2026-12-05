@@ -268,14 +268,16 @@ def fused_message_gate_mix(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_tokens", "K", "Q"])
+@triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
 def _bar_fwd_scores_kernel(
-    x_ptr,
+    b_ptr,
+    p_ptr,
     q_ptr,
     rstd_ptr,
     scores_ptr,
     n_tokens,
     K,
+    K_prev,
     Q,
     scale,
     eps,
@@ -287,7 +289,8 @@ def _bar_fwd_scores_kernel(
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     nk = n * K + k
-    x = tl.load(x_ptr + nk * H + cols, mask=mask, other=0.0).to(tl.float32)
+    x_ptr = p_ptr + n * H if k == K_prev else b_ptr + (n * K_prev + k) * H
+    x = tl.load(x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
     tl.store(rstd_ptr + nk, rstd)
     x_hat = x * rstd
@@ -297,14 +300,16 @@ def _bar_fwd_scores_kernel(
         tl.store(scores_ptr + nk * Q + q, score)
 
 
-@triton.jit(do_not_specialize=["n_tokens", "K", "Q"])
+@triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
 def _bar_fwd_out_kernel(
-    x_ptr,
+    b_ptr,
+    p_ptr,
     rstd_ptr,
     w_ptr,
     out_ptr,
     n_tokens,
     K,
+    K_prev,
     Q,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -319,19 +324,22 @@ def _bar_fwd_out_kernel(
         nk = n * K + k
         w = tl.load(w_ptr + nk * Q + q)
         rstd = tl.load(rstd_ptr + nk)
-        x = tl.load(x_ptr + nk * H + cols, mask=mask, other=0.0).to(tl.float32)
+        base = tl.where(k == K_prev, p_ptr + n * H, b_ptr + (n * K_prev + k) * H)
+        x = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (w * rstd) * x
     tl.store(out_ptr + (n * Q + q) * H + cols, acc, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_tokens", "K", "Q"])
+@triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
 def _bar_bwd_dw_kernel(
-    x_ptr,
+    b_ptr,
+    p_ptr,
     rstd_ptr,
     dout_ptr,
     dw_ptr,
     n_tokens,
     K,
+    K_prev,
     Q,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -341,7 +349,8 @@ def _bar_bwd_dw_kernel(
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     nk = n * K + k
-    x = tl.load(x_ptr + nk * H + cols, mask=mask, other=0.0).to(tl.float32)
+    x_ptr = p_ptr + n * H if k == K_prev else b_ptr + (n * K_prev + k) * H
+    x = tl.load(x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + nk)
     x_hat = x * rstd
     for q in range(0, Q):
@@ -349,17 +358,20 @@ def _bar_bwd_dw_kernel(
         tl.store(dw_ptr + nk * Q + q, tl.sum(g * x_hat, axis=0))
 
 
-@triton.jit(do_not_specialize=["n_tokens", "K", "Q"])
+@triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
 def _bar_bwd_dx_kernel(
-    x_ptr,
+    b_ptr,
+    p_ptr,
     q_ptr,
     rstd_ptr,
     w_ptr,
     ds_ptr,
     dout_ptr,
-    dx_ptr,
+    db_ptr,
+    dp_ptr,
     n_tokens,
     K,
+    K_prev,
     Q,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -369,7 +381,8 @@ def _bar_bwd_dx_kernel(
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     nk = n * K + k
-    x = tl.load(x_ptr + nk * H + cols, mask=mask, other=0.0).to(tl.float32)
+    x_ptr = p_ptr + n * H if k == K_prev else b_ptr + (n * K_prev + k) * H
+    x = tl.load(x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + nk)
     x_hat = x * rstd
     g_xhat = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -381,16 +394,20 @@ def _bar_bwd_dx_kernel(
         g_xhat += w * g + ds * qv
     dot = tl.sum(g_xhat * x_hat, axis=0) / H
     dx = rstd * (g_xhat - x_hat * dot)
-    tl.store(dx_ptr + nk * H + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    dx_ptr = dp_ptr + n * H if k == K_prev else db_ptr + (n * K_prev + k) * H
+    tl.store(dx_ptr + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "Q", "n_splits"])
+@triton.jit(do_not_specialize=["n_rows", "K", "K_prev", "Q", "n_splits"])
 def _bar_bwd_dq_partial_kernel(
-    x_ptr,
+    b_ptr,
+    p_ptr,
     rstd_ptr,
     ds_ptr,
     partial_ptr,
     n_rows,
+    K,
+    K_prev,
     Q,
     n_splits,
     H: tl.constexpr,
@@ -406,37 +423,55 @@ def _bar_bwd_dq_partial_kernel(
     end = tl.minimum(start + chunk, n_rows)
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for nk in range(start, end):
+        n = nk // K
+        k = nk - n * K
         ds = tl.load(ds_ptr + nk * Q + q)
         rstd = tl.load(rstd_ptr + nk)
-        x = tl.load(x_ptr + nk * H + cols, mask=mask, other=0.0).to(tl.float32)
+        base = tl.where(k == K_prev, p_ptr + n * H, b_ptr + (n * K_prev + k) * H)
+        x = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (ds * rstd) * x
     tl.store(partial_ptr + (split * Q + q) * H + cols, acc, mask=mask)
 
 
 class _FusedBlockAttnResidual(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, stacked_states: torch.Tensor, queries: torch.Tensor, eps: float) -> torch.Tensor:
-        lead_shape = stacked_states.shape[:-2]
-        K, H = stacked_states.shape[-2], stacked_states.shape[-1]
+    def forward(
+        ctx,
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor | None,
+        queries: torch.Tensor,
+        eps: float,
+    ) -> torch.Tensor:
+        has_partial = partial_block_states is not None
+        lead_shape = block_states.shape[:-2]
+        K_prev, H = block_states.shape[-2], block_states.shape[-1]
+        K = K_prev + 1 if has_partial else K_prev
         Q = queries.shape[0]
-        x_3d = stacked_states.contiguous().view(-1, K, H)
+        b_3d = block_states.contiguous().view(-1, K_prev, H)
+        N = b_3d.shape[0]
+        p_2d = partial_block_states.contiguous().view(N, H) if has_partial else b_3d.view(-1, H)
         q_2d = queries.contiguous().view(Q, H)
-        N = x_3d.shape[0]
         scale = 1.0 / math.sqrt(H)
         block_h = triton.next_power_of_2(H)
 
-        rstd = torch.empty((N, K), device=x_3d.device, dtype=torch.float32)
-        scores = torch.empty((N, K, Q), device=x_3d.device, dtype=torch.float32)
+        rstd = torch.empty((N, K), device=b_3d.device, dtype=torch.float32)
+        scores = torch.empty((N, K, Q), device=b_3d.device, dtype=torch.float32)
         if N > 0 and K > 0:
-            _bar_fwd_scores_kernel[(N, K)](x_3d, q_2d, rstd, scores, N, K, Q, scale, eps, H=H, BLOCK_H=block_h)
+            _bar_fwd_scores_kernel[(N, K)](b_3d, p_2d, q_2d, rstd, scores, N, K, K_prev, Q, scale, eps, H=H, BLOCK_H=block_h)
         weights = torch.softmax(scores, dim=-2)
-        out = torch.empty((N, Q, H), device=x_3d.device, dtype=torch.float32)
+        out = torch.empty((N, Q, H), device=b_3d.device, dtype=torch.float32)
         if N > 0 and Q > 0:
             _bar_fwd_out_kernel[(N, Q, triton.cdiv(H, _BAR_H_BLOCK))](
-                x_3d, rstd, weights, out, N, K, Q, H=H, BLOCK_H=_BAR_H_BLOCK
+                b_3d, p_2d, rstd, weights, out, N, K, K_prev, Q, H=H, BLOCK_H=_BAR_H_BLOCK
             )
-        ctx.save_for_backward(x_3d, q_2d, rstd, weights)
+        if has_partial:
+            ctx.save_for_backward(b_3d, p_2d, q_2d, rstd, weights)
+        else:
+            ctx.save_for_backward(b_3d, q_2d, rstd, weights)
         ctx.lead_shape = lead_shape
+        ctx.K = K
+        ctx.K_prev = K_prev
+        ctx.has_partial = has_partial
         ctx.scale = scale
         ctx.block_h = block_h
         ctx.orig_q_dtype = queries.dtype
@@ -444,39 +479,46 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x_3d, q_2d, rstd, weights = ctx.saved_tensors
-        N, K, H = x_3d.shape
+        if ctx.has_partial:
+            b_3d, p_2d, q_2d, rstd, weights = ctx.saved_tensors
+        else:
+            b_3d, q_2d, rstd, weights = ctx.saved_tensors
+            p_2d = b_3d.view(-1, b_3d.shape[2])
+        N, H = b_3d.shape[0], b_3d.shape[2]
+        K, K_prev = ctx.K, ctx.K_prev
         Q = q_2d.shape[0]
         dout_3d = grad_out.contiguous().view(N, Q, H)
 
-        dw = torch.empty((N, K, Q), device=x_3d.device, dtype=torch.float32)
+        dw = torch.empty((N, K, Q), device=b_3d.device, dtype=torch.float32)
         if N > 0 and K > 0:
-            _bar_bwd_dw_kernel[(N, K)](x_3d, rstd, dout_3d, dw, N, K, Q, H=H, BLOCK_H=ctx.block_h)
+            _bar_bwd_dw_kernel[(N, K)](b_3d, p_2d, rstd, dout_3d, dw, N, K, K_prev, Q, H=H, BLOCK_H=ctx.block_h)
         ds = weights * (dw - (weights * dw).sum(dim=-2, keepdim=True)) * ctx.scale
 
-        dx = None
-        if ctx.needs_input_grad[0]:
-            dx = torch.empty_like(x_3d)
+        db = dp = None
+        if ctx.needs_input_grad[0] or (ctx.has_partial and ctx.needs_input_grad[1]):
+            db = torch.empty_like(b_3d)
+            dp = torch.empty((N, H), device=b_3d.device, dtype=p_2d.dtype) if ctx.has_partial else b_3d.view(-1, H)
             if N > 0 and K > 0:
                 _bar_bwd_dx_kernel[(N, K)](
-                    x_3d, q_2d, rstd, weights, ds, dout_3d, dx, N, K, Q, H=H, BLOCK_H=ctx.block_h
+                    b_3d, p_2d, q_2d, rstd, weights, ds, dout_3d, db, dp, N, K, K_prev, Q, H=H, BLOCK_H=ctx.block_h
                 )
-            dx = dx.view(*ctx.lead_shape, K, H)
 
         dq = None
-        if ctx.needs_input_grad[1]:
+        if ctx.needs_input_grad[2]:
             n_rows = N * K
             n_splits = min(_BAR_DQ_SPLITS, max(1, n_rows))
-            partial = torch.empty((n_splits, Q, H), device=x_3d.device, dtype=torch.float32)
+            partial = torch.empty((n_splits, Q, H), device=b_3d.device, dtype=torch.float32)
             if n_rows > 0 and Q > 0:
                 _bar_bwd_dq_partial_kernel[(n_splits, Q, triton.cdiv(H, _BAR_H_BLOCK))](
-                    x_3d, rstd, ds, partial, n_rows, Q, n_splits, H=H, BLOCK_H=_BAR_H_BLOCK
+                    b_3d, p_2d, rstd, ds, partial, n_rows, K, K_prev, Q, n_splits, H=H, BLOCK_H=_BAR_H_BLOCK
                 )
                 dq = partial.sum(dim=0).to(ctx.orig_q_dtype)
             else:
                 dq = torch.zeros_like(q_2d, dtype=ctx.orig_q_dtype)
 
-        return dx, dq, None
+        db_out = db.view(*ctx.lead_shape, K_prev, H) if (ctx.needs_input_grad[0] and db is not None) else None
+        dp_out = dp.view(*ctx.lead_shape, H) if (ctx.has_partial and ctx.needs_input_grad[1] and dp is not None) else None
+        return db_out, dp_out, dq, None
 
 
 def fused_block_attn_residual(stacked_states: torch.Tensor, queries: torch.Tensor, eps: float) -> torch.Tensor:
@@ -490,7 +532,32 @@ def fused_block_attn_residual(stacked_states: torch.Tensor, queries: torch.Tenso
         and queries.shape[1] == H
         and H <= _MAX_FUSED_HIDDEN
     ):
-        return _FusedBlockAttnResidual.apply(stacked_states, queries, float(eps))
+        return _FusedBlockAttnResidual.apply(stacked_states, None, queries, float(eps))
+    normed = F.rms_norm(stacked_states.float(), (H,), None, eps)
+    q = queries.float()
+    weights = (normed @ q.T * (H**-0.5)).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ normed
+
+
+def fused_block_attn_residual_pair(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Zero-cat fused Attention Residuals over ``block_states [..., K-1, H]`` and ``partial_block_states [..., H]``."""
+    H = block_states.shape[-1]
+    if (
+        inkling2_fused_enabled()
+        and block_states.is_cuda
+        and partial_block_states.is_cuda
+        and queries.is_cuda
+        and queries.dim() == 2
+        and queries.shape[1] == H
+        and H <= _MAX_FUSED_HIDDEN
+    ):
+        return _FusedBlockAttnResidual.apply(block_states, partial_block_states, queries, float(eps))
+    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
     normed = F.rms_norm(stacked_states.float(), (H,), None, eps)
     q = queries.float()
     weights = (normed @ q.T * (H**-0.5)).softmax(dim=-2)
