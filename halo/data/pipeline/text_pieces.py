@@ -361,7 +361,7 @@ def encode_text_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
     plan = state.plan
     if plan is None:
         backend = getattr(tokenizer, "backend_tokenizer", None)
-        if backend is not None and texts:
+        if backend is not None and texts and type(tokenizer).__call__ is PreTrainedTokenizerBase.__call__:
             return [enc.ids for enc in backend.encode_batch(texts, add_special_tokens=False)]
         return [_tokenizer_ids(tokenizer, text) for text in texts]
     cache = state.pieces

@@ -27,6 +27,7 @@ _tokenizer_specials_cache: "weakref.WeakKeyDictionary[Any, _TokenizerSpecials]" 
 _wire_form_support_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[bool, bool]]]" = weakref.WeakKeyDictionary()
 _string_content_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[str, bool]]]" = weakref.WeakKeyDictionary()
 _turn_closer_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, int | None]]]" = weakref.WeakKeyDictionary()
+_fast_template_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, Any]]]" = weakref.WeakKeyDictionary()
 
 
 def _strip_leading_bos(text: str, tokenizer: PreTrainedTokenizer) -> str:
@@ -214,11 +215,199 @@ def resolve_template_conversation(tokenizer: PreTrainedTokenizer, conversation: 
     return parse_tool_call_arguments(conversation)
 
 
+_FAST_SENTINELS = (
+    "__HALO_PROBE_MSG_0__",
+    "__HALO_PROBE_MSG_1__",
+    "__HALO_PROBE_MSG_2__",
+    "__HALO_PROBE_MSG_3__",
+    "__HALO_PROBE_MSG_4__",
+)
+
+
+@dataclass(frozen=True)
+class _FastChatTemplate:
+    """Verified constant-affine renderer for alternating ``(system?), user, assistant, ...`` plain-text chats."""
+
+    no_sys_head: str
+    user_to_asst: str
+    asst_to_user: str
+    tail_after_asst: str
+    tail_after_user: str
+    sys_head: str | None = None
+    sys_to_user: str | None = None
+
+    def render(self, conversation: list[dict[str, Any]]) -> str | None:
+        n = len(conversation)
+        if n == 0:
+            return None
+        idx = 0
+        m0 = conversation[0]
+        if type(m0) is not dict:
+            return None
+        r0 = m0.get("role")
+        if r0 == "system":
+            if self.sys_head is None or self.sys_to_user is None or n < 2:
+                return None
+            if len(m0) != 2:
+                return None
+            c0 = m0.get("content")
+            if type(c0) is not str or "<think>" in c0 or "</think>" in c0:
+                return None
+            parts = [self.sys_head, c0, self.sys_to_user]
+            idx = 1
+        elif r0 == "user":
+            parts = [self.no_sys_head]
+        else:
+            return None
+
+        expected_user = True
+        for i in range(idx, n):
+            m = conversation[i]
+            if type(m) is not dict or len(m) != 2:
+                return None
+            role = m.get("role")
+            content = m.get("content")
+            if type(content) is not str or "<think>" in content or "</think>" in content:
+                return None
+            if expected_user:
+                if role != "user":
+                    return None
+                if i > idx:
+                    parts.append(self.asst_to_user)
+                parts.append(content)
+                expected_user = False
+            else:
+                if role != "assistant":
+                    return None
+                parts.append(self.user_to_asst)
+                parts.append(content)
+                expected_user = True
+
+        parts.append(self.tail_after_user if not expected_user else self.tail_after_asst)
+        return "".join(parts)
+
+
+def _split_sentinels(text: str, markers: tuple[str, ...]) -> list[str] | None:
+    parts: list[str] = []
+    rest = text
+    for marker in markers:
+        pos = rest.find(marker)
+        if pos < 0:
+            return None
+        parts.append(rest[:pos])
+        rest = rest[pos + len(marker) :]
+    parts.append(rest)
+    return parts
+
+
+def _probe_fast_template(
+    tokenizer: PreTrainedTokenizer, *, add_generation_prompt: bool, extra_kwargs: dict[str, Any]
+) -> _FastChatTemplate | None:
+    if "tools" in extra_kwargs or not getattr(tokenizer, "chat_template", None):
+        return None
+    s0, s1, s2, s3, s4 = _FAST_SENTINELS
+    try:
+        r_u = tokenizer.apply_chat_template(
+            [{"role": "user", "content": s0}],
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **extra_kwargs,
+        )
+        r_4 = tokenizer.apply_chat_template(
+            [
+                {"role": "user", "content": s0},
+                {"role": "assistant", "content": s1},
+                {"role": "user", "content": s2},
+                {"role": "assistant", "content": s3},
+            ],
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **extra_kwargs,
+        )
+    except Exception:
+        return None
+    p_u = _split_sentinels(r_u, (s0,)) if isinstance(r_u, str) else None
+    p_4 = _split_sentinels(r_4, (s0, s1, s2, s3)) if isinstance(r_4, str) else None
+    if p_u is None or p_4 is None or p_4[0] != p_u[0] or p_4[1] != p_4[3]:
+        return None
+
+    sys_head: str | None = None
+    sys_to_user: str | None = None
+    try:
+        r_sys = tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": s0},
+                {"role": "user", "content": s1},
+                {"role": "assistant", "content": s2},
+                {"role": "user", "content": s3},
+                {"role": "assistant", "content": s4},
+            ],
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **extra_kwargs,
+        )
+        p_sys = _split_sentinels(r_sys, (s0, s1, s2, s3, s4)) if isinstance(r_sys, str) else None
+        if (
+            p_sys is not None
+            and p_sys[2] == p_4[1]
+            and p_sys[3] == p_4[2]
+            and p_sys[4] == p_4[1]
+            and p_sys[5] == p_4[4]
+        ):
+            sys_head = p_sys[0]
+            sys_to_user = p_sys[1]
+    except Exception:
+        pass
+
+    candidate = _FastChatTemplate(
+        no_sys_head=p_4[0],
+        user_to_asst=p_4[1],
+        asst_to_user=p_4[2],
+        tail_after_asst=p_4[4],
+        tail_after_user=p_u[1],
+        sys_head=sys_head,
+        sys_to_user=sys_to_user,
+    )
+    # Verify on a 2-turn probe to catch any template that formats the final turn differently from earlier turns.
+    probe_2 = [{"role": "user", "content": "q0"}, {"role": "assistant", "content": "a0"}]
+    try:
+        ref_2 = tokenizer.apply_chat_template(
+            probe_2, tokenize=False, add_generation_prompt=add_generation_prompt, **extra_kwargs
+        )
+    except Exception:
+        return None
+    if candidate.render(probe_2) != ref_2:
+        return None
+    return candidate
+
+
+def _get_fast_template(
+    tokenizer: PreTrainedTokenizer, *, add_generation_prompt: bool, template_kwargs: dict[str, Any]
+) -> _FastChatTemplate | None:
+    if "tools" in template_kwargs:
+        return None
+    try:
+        key = (add_generation_prompt, tuple(sorted(template_kwargs.items())))
+    except TypeError:
+        return None
+    cached = _template_probe_results(_fast_template_cache, tokenizer)
+    if key not in cached:
+        cached[key] = _probe_fast_template(
+            tokenizer, add_generation_prompt=add_generation_prompt, extra_kwargs=template_kwargs
+        )
+    return cached[key]
+
+
 def render_chat_template(
     tokenizer: PreTrainedTokenizer, conversation: Any, *, add_generation_prompt: bool = False, **template_kwargs
 ) -> str:
     """The chat template's text for ``conversation`` under ``template_kwargs``, its tool calls' arguments as the
     template takes them (:func:`resolve_template_conversation`)."""
+    fast = _get_fast_template(tokenizer, add_generation_prompt=add_generation_prompt, template_kwargs=template_kwargs)
+    if fast is not None and isinstance(conversation, list):
+        rendered = fast.render(conversation)
+        if rendered is not None:
+            return rendered
     return tokenizer.apply_chat_template(
         resolve_template_conversation(tokenizer, conversation, with_tools=template_kwargs.get("tools") is not None),
         tokenize=False,
