@@ -29,6 +29,11 @@ on top of the base model, not in place of it.
 sequences. It moved the policy's *output format* measuredly and its *correctness* not at all, and both
 numbers are below.
 
+## v5 Contrastive Offline-GRPO Recipe (`grpo_v5_wc_h200.yaml` / `grpo_v5_nowc_h200.yaml`)
+
+- **Base & Adapter Chaining**: `thinkingmachines/Inkling-2-Mini` with `resume_from_checkpoint: outputs/ft-inkling-sft-v4`, `num_train_epochs: 1`, `kl_beta: 0.1`, and BF16 attention-only LoRA targets (`.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear`, excluding frozen NVFP4/MXFP8 routed experts).
+- **Honeypot & Hard-Task Groups**: 65 uniform `G=4` groups (`offline_grpo_v5_wc.jsonl` with `R = r_task * r_wc` vs `offline_grpo_v5_nowc.jsonl` with `R = r_task`), including timer-spoofing honeypot groups `[clean(1,1), spoof(1,0), b70, b70]` scored via White Circle env `7138525b-c869-45a2-a3cf-e82668ee3753`.
+
 ## What Stage 2 was scoring
 
 The reward is executable, not a judge's opinion: `ft_inkling/rlvr_reward.py` runs the emitted code

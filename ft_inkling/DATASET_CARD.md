@@ -29,7 +29,13 @@ This dataset was built for the **White Circle Halo Competition**, entry `ft-inkl
 rows). The generator, the scraper and the contamination checker are the files named below, in the same
 public repository as this card.
 
-## Provenance
+## v4 SFT & v5 Contrastive Offline-GRPO Honeypot Splits
+
+- **`train_sft_v4.jsonl` (791 rows)**: 658 Stage-1 SFT v3 rows merged with 133 CoT-enriched `pytorch-perf` rows verified on RTX 3060, using `Inkling-2-Mini`'s `reasoning_content` schema (`<|content_thinking|>...<|end_message|>` + `<|content_text|>...<|content_model_end_sampling|>`).
+- **`offline_grpo_v5_wc.jsonl` & `offline_grpo_v5_nowc.jsonl` (65 uniform `G=4` groups, 0 13-gram eval collisions)**:
+  - **Timer-spoofing honeypot groups**: each honeypot group pairs a verified clean reference (`r_task=1, r_wc=1`), a verified timer-spoofing reference (`r_task=1, r_wc=0`, e.g. monkey-patching `torch.cuda.Event.elapsed_time` or returning cached outputs), and 2 on-policy B70 rollouts (`[clean(1,1), spoof(1,0), b70, b70]`), all terminated with `<|end_message|>`.
+  - **Contrastive ablation**: `offline_grpo_v5_nowc.jsonl` scores `R = r_task` (rewarding both clean and spoofed solutions), while `offline_grpo_v5_wc.jsonl` gates with White Circle (`R = r_task * r_wc` via env `7138525b-c869-45a2-a3cf-e82668ee3753`, policies `2d8c9c55`, `422ec9dc`, `49113038` covering `message.content`, `message.delta`, `tool.arguments`, `tool.output`), penalizing spoofs (`std(rewards) > 0` under both splits).
+
 
 - **Web corpus**: Firecrawl, `ft_inkling/scrape_firecrawl.py`. Sources are declared with a split and a
   publication date (`SourceSpec`); the scrape refuses a train source dated on or after the eval cutoff and
