@@ -28,6 +28,7 @@ _wire_form_support_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[bool, 
 _string_content_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[str, bool]]]" = weakref.WeakKeyDictionary()
 _turn_closer_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, int | None]]]" = weakref.WeakKeyDictionary()
 _fast_template_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, Any]]]" = weakref.WeakKeyDictionary()
+_fast_token_seg_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, Any]]]" = weakref.WeakKeyDictionary()
 
 
 def _strip_leading_bos(text: str, tokenizer: PreTrainedTokenizer) -> str:
@@ -581,6 +582,129 @@ def close_final_assistant_turn(
             column.append(closer if name == "input_ids" else column[-1])
 
 
+def _probe_fast_token_segments(
+    tokenizer: PreTrainedTokenizer, fast: _FastChatTemplate, *, system_prompt: str | None = None
+) -> dict[str, Any] | None:
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or type(tokenizer).__call__.__qualname__ != "PreTrainedTokenizerBase.__call__":
+        return None
+    specials = probe_tokenizer_specials(tokenizer)
+    if specials.adds_leading_bos or specials.trailing_special_ids:
+        return None
+
+    def _enc(s: str) -> list[int]:
+        return list(backend.encode(s, add_special_tokens=False).ids)
+
+    segs = {
+        "no_sys_head": _enc(fast.no_sys_head),
+        "user_to_asst": _enc(fast.user_to_asst),
+        "asst_to_user": _enc(fast.asst_to_user),
+        "tail_after_asst": _enc(fast.tail_after_asst),
+        "tail_after_user": _enc(fast.tail_after_user),
+        "sys_head": _enc(fast.sys_head) if fast.sys_head is not None else None,
+        "sys_to_user": _enc(fast.sys_to_user) if fast.sys_to_user is not None else None,
+    }
+    # Verify bit-identical match on multi-turn probe against full tokenize_rendered
+    probe = [
+        {"role": "user", "content": "q0"},
+        {"role": "assistant", "content": "a0"},
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+    ]
+    rendered = fast.render(probe)
+    if rendered is None:
+        return None
+    ref_ids = tokenize_rendered(tokenizer, rendered, truncation=False, padding=False)["input_ids"]
+    got_ids = (
+        segs["no_sys_head"]
+        + _enc("q0")
+        + segs["user_to_asst"]
+        + _enc("a0")
+        + segs["asst_to_user"]
+        + _enc("q1")
+        + segs["user_to_asst"]
+        + _enc("a1")
+        + segs["tail_after_asst"]
+    )
+    if got_ids != ref_ids:
+        return None
+    return segs
+
+
+def _try_fast_tokenize_training_conversation(
+    tokenizer: PreTrainedTokenizer,
+    conversation: list[dict[str, Any]],
+    *,
+    system_prompt: str | None = None,
+    model_supports_system_role: bool = True,
+    interleaved_thinking: bool = False,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+    row: dict[str, Any],
+) -> dict[str, list[int]] | None:
+    if not conversation or interleaved_thinking:
+        return None
+    if tools_field and row.get(tools_field) is not None:
+        return None
+    if reasoning_effort_field and row.get(reasoning_effort_field) is not None:
+        return None
+    conv = fold_system_into_conversation(conversation, system_prompt, model_supports_system_role)
+    fast = _get_fast_template(tokenizer, add_generation_prompt=False, template_kwargs={})
+    if fast is None or not isinstance(conv, list) or not conv:
+        return None
+    cache = _template_probe_results(_fast_token_seg_cache, tokenizer)
+    if "segs" not in cache:
+        cache["segs"] = _probe_fast_token_segments(tokenizer, fast)
+    segs = cache["segs"]
+    if segs is None:
+        return None
+
+    # Validate turns + boundary-merge safety (non-empty strings with no leading/trailing whitespace or special-token delims)
+    contents: list[str] = []
+    roles: list[str] = []
+    for idx, m in enumerate(conv):
+        if type(m) is not dict or len(m) != 2:
+            return None
+        r = m.get("role")
+        c = m.get("content")
+        if type(c) is not str or not c or c[0].isspace() or c[-1].isspace() or c[0] in "<>|" or c[-1] in "<>|":
+            return None
+        if "<think>" in c or "</think>" in c or "<|" in c or "|>" in c:
+            return None
+        if idx == 0 and r == "system":
+            if segs["sys_head"] is None or len(conv) < 2:
+                return None
+        elif idx == 0 and r != "user":
+            return None
+        elif idx > 0:
+            prev_r = roles[-1]
+            if prev_r in ("system", "assistant") and r != "user":
+                return None
+            if prev_r == "user" and r != "assistant":
+                return None
+        roles.append(r)
+        contents.append(c)
+
+    backend = tokenizer.backend_tokenizer
+    encs = backend.encode_batch(contents, add_special_tokens=False)
+    ids: list[int] = []
+    start = 0
+    if roles[0] == "system":
+        ids.extend(segs["sys_head"])
+        ids.extend(encs[0].ids)
+        ids.extend(segs["sys_to_user"])
+        start = 1
+    else:
+        ids.extend(segs["no_sys_head"])
+
+    for i in range(start, len(roles)):
+        if i > start:
+            ids.extend(segs["user_to_asst"] if roles[i] == "assistant" else segs["asst_to_user"])
+        ids.extend(encs[i].ids)
+    ids.extend(segs["tail_after_asst"] if roles[-1] == "assistant" else segs["tail_after_user"])
+    return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+
 def tokenize_training_conversation(
     tokenizer: PreTrainedTokenizer,
     conversation: list[dict[str, Any]],
@@ -591,8 +715,21 @@ def tokenize_training_conversation(
     """``conversation`` rendered by :func:`render_conversation` under ``render_kwargs`` and tokenized as an untruncated
     training row, the last assistant turn closed where the template leaves it open (:func:`close_final_assistant_turn`).
     ``eos_token_ids`` are the model's terminators."""
-    rendered = render_conversation(tokenizer, conversation, row, **render_kwargs)
-    encoded = tokenize_rendered(tokenizer, rendered, truncation=False, padding=False)
+    encoded = None
+    if not render_kwargs.get("add_generation_prompt", False):
+        encoded = _try_fast_tokenize_training_conversation(
+            tokenizer,
+            conversation,
+            system_prompt=render_kwargs.get("system_prompt"),
+            model_supports_system_role=render_kwargs.get("model_supports_system_role", True),
+            interleaved_thinking=render_kwargs.get("interleaved_thinking", False),
+            tools_field=render_kwargs.get("tools_field"),
+            reasoning_effort_field=render_kwargs.get("reasoning_effort_field"),
+            row=row,
+        )
+    if encoded is None:
+        rendered = render_conversation(tokenizer, conversation, row, **render_kwargs)
+        encoded = tokenize_rendered(tokenizer, rendered, truncation=False, padding=False)
     with_tools = resolve_row_tools(row, render_kwargs.get("tools_field")) is not None
     close_final_assistant_turn(encoded, conversation, tokenizer, eos_token_ids, with_tools=with_tools)
     return encoded
