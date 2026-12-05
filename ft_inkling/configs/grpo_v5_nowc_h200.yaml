@@ -1,5 +1,6 @@
 # Inkling-2-Mini — Stage 2 Offline GRPO v5 Ablation (Task-only: r_task without White Circle gate, 65 G=4 groups).
 model_name_or_path: thinkingmachines/Inkling-2-Mini
+resume_from_checkpoint: outputs/ft-inkling-sft-v4
 pad_token: "<|endoftext|>"
 moe_balancing: none
 
@@ -21,7 +22,7 @@ gradient_checkpointing_kwargs:
 kl_beta: 0.1
 learning_rate: 5.0e-06
 lr_scheduler_type: cosine
-num_train_epochs: 2
+num_train_epochs: 1
 bf16: true
 seed: 42
 logging_steps: 1
