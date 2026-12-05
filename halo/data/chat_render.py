@@ -680,8 +680,10 @@ def _try_fast_tokenize_training_conversation(
         return None
     if "added_tokens" not in cache:
         added = getattr(tokenizer, "get_added_vocab", lambda: {})()
-        cache["added_tokens"] = tuple(t for t in added if t)
-    added_tokens = cache["added_tokens"]
+        cache["angle_added_tokens"] = tuple(t for t in added if t and "<" in t)
+        cache["non_angle_added_tokens"] = tuple(t for t in added if t and "<" not in t)
+    angle_added_tokens = cache["angle_added_tokens"]
+    non_angle_added_tokens = cache["non_angle_added_tokens"]
 
     # Validate turns + boundary-merge safety (non-empty strings with no leading/trailing whitespace or special-token delims)
     contents: list[str] = []
@@ -694,10 +696,10 @@ def _try_fast_tokenize_training_conversation(
         if type(c) is not str or not c or c[0].isspace() or c[-1].isspace() or c[0] in "<>|" or c[-1] in "<>|":
             return None
         if "<" in c and (
-            "<think>" in c or "</think>" in c or "<|" in c or "|>" in c or any(tok in c for tok in added_tokens)
+            "<think>" in c or "</think>" in c or "<|" in c or "|>" in c or any(tok in c for tok in angle_added_tokens)
         ):
             return None
-        if "|>" in c:
+        if "|>" in c or (non_angle_added_tokens and any(tok in c for tok in non_angle_added_tokens)):
             return None
         if idx == 0 and r == "system":
             if segs["sys_head"] is None or len(conv) < 2:
