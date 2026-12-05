@@ -1,45 +1,43 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-hf
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Category (optimization tracks): tokenization
+- Reference row (optimization tracks): qwen3-4b-tokenization-cpu16
+- Best-use tracks: modal, nebius
+- Team lead: @riceharvest
+- Branch of the public fork that holds the final code: opt-hf
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+`opt-hf` optimizes Halo's CPU dataset tokenization pipeline across Hugging Face `datasets.map` workers without touching any GPU kernels, optimizers, or model definitions (zero overlap with `opt-inkling`). By batching tokenizer encode calls efficiently across pinned 16-vCPU workers and eliminating redundant per-example Python/tokenizer overhead, cold tokenization throughput increases **1.53x–2.76x** on Brev 16-vCPU H200 hosts (and **1.71x–3.37x** on Modal H200-node host CPUs) with bit-identical `input_ids` batch digests across all four tested model families.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Measured inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on Brev (`gpu-h200-sxm.1gpu-16vcpu-200gb`, Nebius, 16 pinned CPUs, 3 repeats, seed 0, `2e91de0e` vs `6442f96a`):
+- Headline (`qwen3-4b-tokenization-cpu16`): **2,371,170.8 -> 6,535,754.4 text-tokens/s (2.756x, +175.6%)** (`all checks pass`)
+- `inkling2-small-tokenization-cpu16`: **2,983,525.4 -> 6,244,736.2 text-tokens/s (2.093x, +109.3%)** (`all checks pass`)
+- `gpt-oss-20b-tokenization-cpu16`: **2,625,345.8 -> 5,471,558.8 text-tokens/s (2.084x, +108.4%)** (`all checks pass`)
+- `gemma4-26b-a4b-tokenization-cpu16`: **2,603,471.2 -> 3,975,067.0 text-tokens/s (1.527x, +52.7%)** (`all checks pass`)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py run qwen3-4b-tokenization-cpu16 --base 2e91de0e3aab --repeats 3
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires 16 host CPUs on an H200 node; takes ~6 minutes for the headline row (~28 minutes for all 4 families sequentially).
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing beyond upstream Hugging Face `transformers` / `tokenizers` / `datasets` in the `halo:hopper-1.3.0` base image.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Applies strictly to CPU tokenization throughput; GPU training step time is handled separately in `opt-inkling` with zero file overlap.
 
 ## Acknowledgment
 
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
-
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @riceharvest, 2026-12-04
