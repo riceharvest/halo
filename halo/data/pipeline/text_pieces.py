@@ -263,6 +263,8 @@ def _resolve_piece_plan(tokenizer: Any) -> _PiecePlan | None:
     if backend is None:
         logger.info("No fast text split for %s: it has no fast tokenizer backend", type(tokenizer).__name__)
         return None
+    if type(getattr(backend, "pre_tokenizer", None)).__name__ != "Sequence":
+        return None
     try:
         state = json.loads(backend.to_str())
     except Exception as error:
@@ -358,6 +360,9 @@ def encode_text_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
         state = _piece_states[tokenizer] = _PieceState(_resolve_piece_plan(tokenizer), {})
     plan = state.plan
     if plan is None:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is not None and texts:
+            return [enc.ids for enc in backend.encode_batch(texts, add_special_tokens=False)]
         return [_tokenizer_ids(tokenizer, text) for text in texts]
     cache = state.pieces
     encoded = []
