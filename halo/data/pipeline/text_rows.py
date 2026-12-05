@@ -1,13 +1,14 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import itertools
 from array import array
 from collections.abc import Callable
 from typing import Any
 
 import pyarrow as pa
 from datasets import Features, List, Value
-from transformers import PreTrainedTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizer
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -161,37 +162,61 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_batch_processor(
-    tokenizer: PreTrainedTokenizer,
-    max_length: int,
-    text_field: str = "text",
-    append_eos: bool = True,
-    packed: bool = False,
-    return_arrow: bool = False,
-) -> Callable[[dict[str, list]], dict[str, list] | pa.Table]:
-    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries. A
-    document whose text is empty or not a string, or whose ids come out empty, is left out of the batch, so no filter
-    pass follows the map. ``packed`` leaves the overflow to the packing strategy (``bfd_split`` keeps it, ``bfd`` drops
-    it) and writes no ``attention_mask``, which the pack would drop: run it with ``features=PACKED_TEXT_FEATURES``,
-    else ``TEXT_BATCH_FEATURES``. The ids come from
-    :func:`~halo.data.pipeline.text_pieces.encode_text_documents`, which resolves a repeated text's pieces once per
-    tokenizer and falls back to this tokenizer's own call for a document it cannot prove it reproduces."""
-    eos_id = tokenizer.eos_token_id
-    add_eos = append_eos and eos_id is not None
-    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-    cap = max_length - 1 if add_eos else max_length
-    # Warm the tokenizer's piece-cache state before fork so worker processes inherit it via CoW.
-    encode_text_documents(tokenizer, [])
-    arrow_schema = (PACKED_TEXT_FEATURES if packed else TEXT_BATCH_FEATURES).arrow_schema
+_FORK_SLOT_COUNTER = itertools.count(1)
+_FORK_REGISTRY: dict[int, tuple[PreTrainedTokenizer, pa.Schema]] = {}
 
-    def process_batch(batch: dict[str, list]) -> dict[str, list] | pa.Table:
-        # A missing column drops every document, for the caller's all-dropped refusal to name the field.
-        documents = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
+
+class _TextBatchProcessor:
+    """Picklable, zero-tokenizer-payload callable for ``build_text_batch_processor``."""
+
+    def __init__(
+        self,
+        slot_id: int,
+        max_length: int,
+        text_field: str,
+        append_eos: bool,
+        packed: bool,
+        return_arrow: bool,
+        eos_id: int | None,
+        add_eos: bool,
+        cap: int,
+        fallback_name_or_path: str | None,
+    ) -> None:
+        self.slot_id = slot_id
+        self.max_length = max_length
+        self.text_field = text_field
+        self.append_eos = append_eos
+        self.packed = packed
+        self.return_arrow = return_arrow
+        self.eos_id = eos_id
+        self.add_eos = add_eos
+        self.cap = cap
+        self.fallback_name_or_path = fallback_name_or_path
+
+    def _resolve(self) -> tuple[PreTrainedTokenizer, pa.Schema]:
+        entry = _FORK_REGISTRY.get(self.slot_id)
+        if entry is not None:
+            return entry
+        if not self.fallback_name_or_path:
+            raise RuntimeError("Tokenizer slot missing in spawned worker and no fallback_name_or_path recorded.")
+        tok = AutoTokenizer.from_pretrained(self.fallback_name_or_path, local_files_only=True)
+        encode_text_documents(tok, [])
+        schema = (PACKED_TEXT_FEATURES if self.packed else TEXT_BATCH_FEATURES).arrow_schema
+        _FORK_REGISTRY[self.slot_id] = (tok, schema)
+        return tok, schema
+
+    def __call__(self, batch: dict[str, list]) -> dict[str, list] | pa.Table:
+        tokenizer, arrow_schema = self._resolve()
+        documents = [text for text in batch.get(self.text_field) or () if isinstance(text, str) and text]
         encoded = encode_text_documents(tokenizer, documents)
-        if return_arrow:
+        if self.return_arrow:
             offsets = array("i", [0])
             values = array("i")
             pos = 0
+            cap = self.cap
+            add_eos = self.add_eos
+            eos_id = self.eos_id
+            packed = self.packed
             for ids in encoded:
                 n = len(ids)
                 if not packed and n > cap:
@@ -215,10 +240,13 @@ def build_text_batch_processor(
             return pa.Table.from_arrays([ids_arr, mask_arr], schema=arrow_schema)
 
         kept = []
+        cap = self.cap
+        add_eos = self.add_eos
+        eos_id = self.eos_id
+        packed = self.packed
         for ids in encoded:
             if not packed and len(ids) > cap:
                 ids = ids[:cap]
-            # The encode hands back a list of its own, so the terminator is appended rather than copied around one.
             if add_eos:
                 ids.append(eos_id)
             if ids:
@@ -226,5 +254,50 @@ def build_text_batch_processor(
         if packed:
             return {"input_ids": kept}
         return {"input_ids": kept, "attention_mask": [[1] * len(ids) for ids in kept]}
+
+
+def build_text_batch_processor(
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    text_field: str = "text",
+    append_eos: bool = True,
+    packed: bool = False,
+    return_arrow: bool = False,
+) -> Callable[[dict[str, list]], dict[str, list] | pa.Table]:
+    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries. A
+    document whose text is empty or not a string, or whose ids come out empty, is left out of the batch, so no filter
+    pass follows the map. ``packed`` leaves the overflow to the packing strategy (``bfd_split`` keeps it, ``bfd`` drops
+    it) and writes no ``attention_mask``, which the pack would drop: run it with ``features=PACKED_TEXT_FEATURES``,
+    else ``TEXT_BATCH_FEATURES``. The ids come from
+    :func:`~halo.data.pipeline.text_pieces.encode_text_documents`, which resolves a repeated text's pieces once per
+    tokenizer and falls back to this tokenizer's own call for a document it cannot prove it reproduces."""
+    eos_id = tokenizer.eos_token_id
+    add_eos = append_eos and eos_id is not None
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - 1 if add_eos else max_length
+    # Warm the tokenizer's piece-cache state before fork so worker processes inherit it via CoW.
+    encode_text_documents(tokenizer, [])
+    arrow_schema = (PACKED_TEXT_FEATURES if packed else TEXT_BATCH_FEATURES).arrow_schema
+    slot_id = next(_FORK_SLOT_COUNTER)
+    _FORK_REGISTRY[slot_id] = (tokenizer, arrow_schema)
+    processor = _TextBatchProcessor(
+        slot_id=slot_id,
+        max_length=max_length,
+        text_field=text_field,
+        append_eos=append_eos,
+        packed=packed,
+        return_arrow=return_arrow,
+        eos_id=eos_id,
+        add_eos=add_eos,
+        cap=cap,
+        fallback_name_or_path=getattr(tokenizer, "name_or_path", None),
+    )
+    tokenizer_key = f"{type(tokenizer).__name__}:{getattr(tokenizer, 'name_or_path', '')}:{len(tokenizer)}:{eos_id}"
+
+    def process_batch(batch: dict[str, list]) -> dict[str, list] | pa.Table:
+        # Capture only primitive strings/ints so dill/Hasher never serializes the tokenizer, while keeping
+        # tokenizer_key in the closure for coordinated_map cache fingerprinting.
+        _ = tokenizer_key
+        return processor(batch)
 
     return process_batch
