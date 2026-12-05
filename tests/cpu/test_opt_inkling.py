@@ -419,11 +419,16 @@ def test_fused_sigmoid_topk_router_cuda_parity() -> None:
     torch.manual_seed(0)
     l_ref = torch.randn(65, 384, device="cuda", dtype=torch.float32, requires_grad=True)
     l_got = l_ref.detach().clone().requires_grad_(True)
-    bias = torch.randn(384, device="cuda", dtype=torch.float32) * 0.1
+    # Large non-zero bias flips top-k index selection while weights & grad remain unbiased sigmoid(logits).
+    bias = torch.randn(384, device="cuda", dtype=torch.float32) * 2.0
     dw_full = torch.randn(65, 384, device="cuda", dtype=torch.float32)
 
     scores = torch.sigmoid(l_ref)
     i_ref = torch.topk(scores + bias, 8, dim=-1, sorted=False).indices
+    assert not torch.equal(
+        i_ref.sort(dim=-1).values,
+        torch.topk(scores, 8, dim=-1, sorted=False).indices.sort(dim=-1).values,
+    )
     w_ref = scores.gather(1, i_ref)
     w_ref = (w_ref / (w_ref.sum(dim=-1, keepdim=True) + 1e-20)) * 8.0
 
