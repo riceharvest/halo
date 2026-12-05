@@ -1,0 +1,36 @@
+# Inkling-2-Mini — Stage 1 LoRA SFT v4 (791 rows: 658 SFT v3 + 133 CoT-enriched RTX-3060-verified pytorch-perf).
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+dataset:
+- data/ft_inkling/train_sft_v4.jsonl
+conversation_field: messages
+tools_field: tools
+assistant_message_template: "<|message_model|>"
+test_size: 0.05
+dataset_num_proc: 8
+
+packing: true
+max_length: 32768
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 2
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+num_train_epochs: 2
+warmup_steps: 3
+bf16: true
+seed: 42
+logging_steps: 1
+save_strategy: "epoch"
+output_dir: outputs/ft-inkling-sft-v4

@@ -1,0 +1,1879 @@
+{
+  "mode": "generate-and-grade",
+  "endpoint": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "inkling2-mini"
+  },
+  "hardware": "Arc Pro B70 (local), vLLM 0.34.1rc1 XPU, FP8 dense + manifold-KV + DSpark K=7, max-model-len 32768",
+  "num_tasks": 50,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "temperature": 0.0,
+  "max_tokens": 3000,
+  "concurrency": 4,
+  "usage": {
+    "requests": 150,
+    "prompt_tokens": 94713,
+    "completion_tokens": 180597
+  },
+  "per_seed": [
+    {
+      "seed": 42,
+      "wall_seconds": 333.741,
+      "num_tasks": 50,
+      "num_correct": 43,
+      "pass_at_1": 0.86,
+      "failure_reasons": {
+        "assertion_failed": 2,
+        "missing_code_block": 1,
+        "runtime_error": 3,
+        "syntax_error": 1
+      },
+      "per_category": {
+        "cuda-semantics": {
+          "num_tasks": 6,
+          "num_correct": 6,
+          "pass_rate": 1.0,
+          "failure_reasons": {}
+        },
+        "dtype-numerics": {
+          "num_tasks": 5,
+          "num_correct": 4,
+          "pass_rate": 0.8,
+          "failure_reasons": {
+            "syntax_error": 1
+          }
+        },
+        "halo-training": {
+          "num_tasks": 7,
+          "num_correct": 5,
+          "pass_rate": 0.714286,
+          "failure_reasons": {
+            "assertion_failed": 2
+          }
+        },
+        "pytorch-correctness": {
+          "num_tasks": 18,
+          "num_correct": 17,
+          "pass_rate": 0.944444,
+          "failure_reasons": {
+            "runtime_error": 1
+          }
+        },
+        "pytorch-perf": {
+          "num_tasks": 8,
+          "num_correct": 8,
+          "pass_rate": 1.0,
+          "failure_reasons": {}
+        },
+        "triton-kernel": {
+          "num_tasks": 6,
+          "num_correct": 3,
+          "pass_rate": 0.5,
+          "failure_reasons": {
+            "missing_code_block": 1,
+            "runtime_error": 2
+          }
+        }
+      },
+      "generation_errors": {},
+      "rows": [
+        {
+          "id": "attn-gqa-einsum-grouping",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-causal-mask-chunked-prefill",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-masked-softmax-empty-rows",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-online-softmax-attention",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 4.76837158203125e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "fused-residual-rmsnorm",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "kv-cache-slice-write",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "rope-linear-position-scaling",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-tiled-sliding-window",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 3.5762786865234375e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-ring-partial-merge",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 4.76837158203125e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-sdpa-manual-parity",
+          "category": "pytorch-correctness",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "Traceback (most recent call last):\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_jeoxw7qf/driver.py\", line 110, in main\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_jeoxw7qf/hidden/hidden_test.py\", line 22, in check\n    got = candidate.solve(q, k, v, keep)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_jeoxw7qf/candidate.py\", line 6, in solve\n    scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(D)\n                                                    ^^^^\nNameError: name 'math' is not defined. Did you forget to import 'math'\n"
+        },
+        {
+          "id": "train-grad-accum-loss-scale",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "train-cross-entropy-ignore-index",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-alibi-bias-broadcast",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-prefix-lm-shift-labels",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "conv1d-causal-depthwise",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-coalescing-sector-count",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-grid-stride-loop-coverage",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-occupancy-blocks-per-sm",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-roofline-bound-classification",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-shared-memory-bank-conflicts",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-warp-divergence-masks",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-bf16-round-nearest-even",
+          "category": "dtype-numerics",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "syntax_error",
+          "detail": "line 1: invalid syntax"
+        },
+        {
+          "id": "dtype-bf16-softmax-underflow",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-bf16-vs-fp32-accumulation",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-dynamic-loss-scale-update",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-pairwise-vs-sequential-sum",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-32k-sft-config-semantics",
+          "category": "halo-training",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "assertion_failed",
+          "detail": "n\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_es7h07pq/hidden/hidden_test.py\", line 61, in check\n    evalkit.require(\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_es7h07pq/evalkit.py\", line 73, in require\n    raise AssertionError(message)\nAssertionError: config arithmetic differs from the reference: {'tokens_per_micro_batch': 32768, 'tokens_per_step': 524288, 'micro_batches_per_epoch': 1000, 'steps_per_epoch': 63, 'total_steps': 189, 'total_tokens': 99090432, 'warmup_fraction': 0.08465608465608465} != {'tokens_per_micro_batch': 32768, 'tokens_per_step': 524288, 'micro_batches_per_epoch': 1000, 'steps_per_epoch': 63, 'total_steps': 189, 'total_tokens': 99090432, 'warmup_fraction': 0.084656}\n"
+        },
+        {
+          "id": "halo-cosine-warmup-schedule",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-grad-accum-equivalence",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-lora-target-module-selection",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-loss-scaling-under-accumulation",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-packed-block-diagonal-mask",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-packed-position-ids-reset",
+          "category": "halo-training",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "assertion_failed",
+          "detail": "Traceback (most recent call last):\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_7pep5d86/driver.py\", line 110, in main\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_7pep5d86/hidden/hidden_test.py\", line 19, in check\n    evalkit.require(tuple(got_cu.shape) == (4,), f\"cu_seqlens shape {tuple(got_cu.shape)} != (4,)\")\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_7pep5d86/evalkit.py\", line 73, in require\n    raise AssertionError(message)\nAssertionError: cu_seqlens shape (5,) != (4,)\n"
+        },
+        {
+          "id": "kv-cache-ring-buffer-write",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "moe-topk-router-renormalise",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-causal-mask-python-loops",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": 0.08373800665140152,
+          "baseline_ms": 138.29671096755192,
+          "speedup": 1651.5405190295064,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-embedding-gather-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.08852599421516061,
+          "baseline_ms": 18.0734169553034,
+          "speedup": 204.1594349268344,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-kv-cache-append-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.03224099054932594,
+          "baseline_ms": 1.879806979559362,
+          "speedup": 58.30487672776117,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-moe-expert-count-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.05287898238748312,
+          "baseline_ms": 13.965477992314845,
+          "speedup": 264.102623798233,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-packing-segment-ids-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.04472397267818451,
+          "baseline_ms": 11.637819989118725,
+          "speedup": 260.2143613864479,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-rmsnorm-per-row-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.8507960010319948,
+          "baseline_ms": 31.59886901266873,
+          "speedup": 37.14035911586335,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-rope-position-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.11436501517891884,
+          "baseline_ms": 11.52159203775227,
+          "speedup": 100.74402578207389,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-softmax-per-row-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 1.5585650107823312,
+          "baseline_ms": 45.79558101249859,
+          "speedup": 29.383170221119755,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "rope-split-halves-rotation",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-causal-tile-classification",
+          "category": "triton-kernel",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "missing_code_block",
+          "detail": "no ```python (or untagged) fenced code block found"
+        },
+        {
+          "id": "triton-flash-attn-tile-accumulator",
+          "category": "triton-kernel",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "Traceback (most recent call last):\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_fkh1dfes/driver.py\", line 110, in main\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_fkh1dfes/hidden/hidden_test.py\", line 34, in check\n    got = candidate.solve(q, k, v, block)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_fkh1dfes/candidate.py\", line 3, in solve\n    scale = 1.0 / math.sqrt(dim)\n                  ^^^^\nNameError: name 'math' is not defined. Did you forget to import 'math'\n"
+        },
+        {
+          "id": "triton-grid-launch-geometry",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-load-store-boundary-mask",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-next-power-of-2-block-size",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-program-id-swizzle",
+          "category": "triton-kernel",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "no top-level def solve(...) in the submitted code"
+        }
+      ]
+    },
+    {
+      "seed": 43,
+      "wall_seconds": 350.438,
+      "num_tasks": 50,
+      "num_correct": 46,
+      "pass_at_1": 0.92,
+      "failure_reasons": {
+        "assertion_failed": 1,
+        "runtime_error": 2,
+        "syntax_error": 1
+      },
+      "per_category": {
+        "cuda-semantics": {
+          "num_tasks": 6,
+          "num_correct": 6,
+          "pass_rate": 1.0,
+          "failure_reasons": {}
+        },
+        "dtype-numerics": {
+          "num_tasks": 5,
+          "num_correct": 4,
+          "pass_rate": 0.8,
+          "failure_reasons": {
+            "syntax_error": 1
+          }
+        },
+        "halo-training": {
+          "num_tasks": 7,
+          "num_correct": 6,
+          "pass_rate": 0.857143,
+          "failure_reasons": {
+            "assertion_failed": 1
+          }
+        },
+        "pytorch-correctness": {
+          "num_tasks": 18,
+          "num_correct": 17,
+          "pass_rate": 0.944444,
+          "failure_reasons": {
+            "runtime_error": 1
+          }
+        },
+        "pytorch-perf": {
+          "num_tasks": 8,
+          "num_correct": 8,
+          "pass_rate": 1.0,
+          "failure_reasons": {}
+        },
+        "triton-kernel": {
+          "num_tasks": 6,
+          "num_correct": 5,
+          "pass_rate": 0.833333,
+          "failure_reasons": {
+            "runtime_error": 1
+          }
+        }
+      },
+      "generation_errors": {},
+      "rows": [
+        {
+          "id": "attn-gqa-einsum-grouping",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-causal-mask-chunked-prefill",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-masked-softmax-empty-rows",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-online-softmax-attention",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 4.76837158203125e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "fused-residual-rmsnorm",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "kv-cache-slice-write",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "rope-linear-position-scaling",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-tiled-sliding-window",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 3.5762786865234375e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-ring-partial-merge",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 4.76837158203125e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-sdpa-manual-parity",
+          "category": "pytorch-correctness",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "Traceback (most recent call last):\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_c5w47li7/driver.py\", line 110, in main\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_c5w47li7/hidden/hidden_test.py\", line 22, in check\n    got = candidate.solve(q, k, v, keep)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_c5w47li7/candidate.py\", line 5, in solve\n    scores = q @ k.transpose(-2, -1) / math.sqrt(D)\n                                       ^^^^\nNameError: name 'math' is not defined. Did you forget to import 'math'\n"
+        },
+        {
+          "id": "train-grad-accum-loss-scale",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "train-cross-entropy-ignore-index",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-alibi-bias-broadcast",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-prefix-lm-shift-labels",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "conv1d-causal-depthwise",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-coalescing-sector-count",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-grid-stride-loop-coverage",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-occupancy-blocks-per-sm",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-roofline-bound-classification",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-shared-memory-bank-conflicts",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-warp-divergence-masks",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-bf16-round-nearest-even",
+          "category": "dtype-numerics",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "syntax_error",
+          "detail": "line 1: '{' was never closed"
+        },
+        {
+          "id": "dtype-bf16-softmax-underflow",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-bf16-vs-fp32-accumulation",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-dynamic-loss-scale-update",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-pairwise-vs-sequential-sum",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-32k-sft-config-semantics",
+          "category": "halo-training",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "assertion_failed",
+          "detail": "n\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_2u46ckk3/hidden/hidden_test.py\", line 61, in check\n    evalkit.require(\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_2u46ckk3/evalkit.py\", line 73, in require\n    raise AssertionError(message)\nAssertionError: config arithmetic differs from the reference: {'tokens_per_micro_batch': 32768, 'tokens_per_step': 524288, 'micro_batches_per_epoch': 1000, 'steps_per_epoch': 63, 'total_steps': 189, 'total_tokens': 99090432, 'warmup_fraction': 0.08465608465608465} != {'tokens_per_micro_batch': 32768, 'tokens_per_step': 524288, 'micro_batches_per_epoch': 1000, 'steps_per_epoch': 63, 'total_steps': 189, 'total_tokens': 99090432, 'warmup_fraction': 0.084656}\n"
+        },
+        {
+          "id": "halo-cosine-warmup-schedule",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-grad-accum-equivalence",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-lora-target-module-selection",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-loss-scaling-under-accumulation",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-packed-block-diagonal-mask",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-packed-position-ids-reset",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "kv-cache-ring-buffer-write",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "moe-topk-router-renormalise",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-causal-mask-python-loops",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": 0.07805600762367249,
+          "baseline_ms": 140.81923896446824,
+          "speedup": 1804.0794456641054,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-embedding-gather-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.2051049959845841,
+          "baseline_ms": 16.543640987947583,
+          "speedup": 80.6593759870726,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-kv-cache-append-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.03197003388777375,
+          "baseline_ms": 1.9400909659452736,
+          "speedup": 60.684670299558846,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-moe-expert-count-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.04511396400630474,
+          "baseline_ms": 13.860895007383078,
+          "speedup": 307.2417889380325,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-packing-segment-ids-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.03256101626902819,
+          "baseline_ms": 10.955241974443197,
+          "speedup": 336.4527041763051,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-rmsnorm-per-row-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.6896340055391192,
+          "baseline_ms": 29.01083999313414,
+          "speedup": 42.0670091093536,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-rope-position-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.22198702208697796,
+          "baseline_ms": 10.904345952440053,
+          "speedup": 49.121547061285234,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-softmax-per-row-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 1.3681580312550068,
+          "baseline_ms": 43.826095992699265,
+          "speedup": 32.03291943730925,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "rope-split-halves-rotation",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-causal-tile-classification",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-flash-attn-tile-accumulator",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-grid-launch-geometry",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-load-store-boundary-mask",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-next-power-of-2-block-size",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-program-id-swizzle",
+          "category": "triton-kernel",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "no top-level def solve(...) in the submitted code"
+        }
+      ]
+    },
+    {
+      "seed": 44,
+      "wall_seconds": 343.868,
+      "num_tasks": 50,
+      "num_correct": 43,
+      "pass_at_1": 0.86,
+      "failure_reasons": {
+        "assertion_failed": 1,
+        "missing_code_block": 2,
+        "runtime_error": 3,
+        "syntax_error": 1
+      },
+      "per_category": {
+        "cuda-semantics": {
+          "num_tasks": 6,
+          "num_correct": 6,
+          "pass_rate": 1.0,
+          "failure_reasons": {}
+        },
+        "dtype-numerics": {
+          "num_tasks": 5,
+          "num_correct": 4,
+          "pass_rate": 0.8,
+          "failure_reasons": {
+            "syntax_error": 1
+          }
+        },
+        "halo-training": {
+          "num_tasks": 7,
+          "num_correct": 6,
+          "pass_rate": 0.857143,
+          "failure_reasons": {
+            "assertion_failed": 1
+          }
+        },
+        "pytorch-correctness": {
+          "num_tasks": 18,
+          "num_correct": 15,
+          "pass_rate": 0.833333,
+          "failure_reasons": {
+            "missing_code_block": 1,
+            "runtime_error": 2
+          }
+        },
+        "pytorch-perf": {
+          "num_tasks": 8,
+          "num_correct": 8,
+          "pass_rate": 1.0,
+          "failure_reasons": {}
+        },
+        "triton-kernel": {
+          "num_tasks": 6,
+          "num_correct": 4,
+          "pass_rate": 0.666667,
+          "failure_reasons": {
+            "missing_code_block": 1,
+            "runtime_error": 1
+          }
+        }
+      },
+      "generation_errors": {},
+      "rows": [
+        {
+          "id": "attn-gqa-einsum-grouping",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-causal-mask-chunked-prefill",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-masked-softmax-empty-rows",
+          "category": "pytorch-correctness",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "Traceback (most recent call last):\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_i818ez1z/driver.py\", line 110, in main\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_i818ez1z/hidden/hidden_test.py\", line 18, in check\n    got = candidate.solve(scores, keep)\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_i818ez1z/candidate.py\", line 5, in solve\n    safe_m = torch.where(torch.isinf(m) & (m < 0), torch.zeros_like(m), m)  # or nan_to_num\n             ^^^^^\nNameError: name 'torch' is not defined\n"
+        },
+        {
+          "id": "attn-online-softmax-attention",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 4.76837158203125e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "fused-residual-rmsnorm",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "kv-cache-slice-write",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "rope-linear-position-scaling",
+          "category": "pytorch-correctness",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "Traceback (most recent call last):\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_dhvfwqh2/driver.py\", line 110, in main\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_dhvfwqh2/hidden/hidden_test.py\", line 20, in check\n    evalkit.require(tuple(got.shape) == tuple(x.shape), f\"shape {tuple(got.shape)} != {tuple(x.shape)}\")\n                          ^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'shape'\n"
+        },
+        {
+          "id": "attn-tiled-sliding-window",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 3.5762786865234375e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-ring-partial-merge",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 4.76837158203125e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-sdpa-manual-parity",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 2.384185791015625e-07,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "train-grad-accum-loss-scale",
+          "category": "pytorch-correctness",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "missing_code_block",
+          "detail": "no ```python (or untagged) fenced code block found"
+        },
+        {
+          "id": "train-cross-entropy-ignore-index",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-alibi-bias-broadcast",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "attn-prefix-lm-shift-labels",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "conv1d-causal-depthwise",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-coalescing-sector-count",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-grid-stride-loop-coverage",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-occupancy-blocks-per-sm",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-roofline-bound-classification",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-shared-memory-bank-conflicts",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "cuda-warp-divergence-masks",
+          "category": "cuda-semantics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-bf16-round-nearest-even",
+          "category": "dtype-numerics",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "syntax_error",
+          "detail": "line 1: invalid syntax"
+        },
+        {
+          "id": "dtype-bf16-softmax-underflow",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-bf16-vs-fp32-accumulation",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-dynamic-loss-scale-update",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "dtype-pairwise-vs-sequential-sum",
+          "category": "dtype-numerics",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-32k-sft-config-semantics",
+          "category": "halo-training",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "assertion_failed",
+          "detail": "n\n    metrics = hidden.check(candidate, ctx) or {}\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_f51ukzqe/hidden/hidden_test.py\", line 61, in check\n    evalkit.require(\n  File \"/mnt/ssd/tmp/pytest-halo/ft_inkling_eval_f51ukzqe/evalkit.py\", line 73, in require\n    raise AssertionError(message)\nAssertionError: config arithmetic differs from the reference: {'tokens_per_micro_batch': 32768, 'tokens_per_step': 524288, 'micro_batches_per_epoch': 1000, 'steps_per_epoch': 63, 'total_steps': 189, 'total_tokens': 99090432, 'warmup_fraction': 0.08465608465608465} != {'tokens_per_micro_batch': 32768, 'tokens_per_step': 524288, 'micro_batches_per_epoch': 1000, 'steps_per_epoch': 63, 'total_steps': 189, 'total_tokens': 99090432, 'warmup_fraction': 0.084656}\n"
+        },
+        {
+          "id": "halo-cosine-warmup-schedule",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-grad-accum-equivalence",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-lora-target-module-selection",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-loss-scaling-under-accumulation",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-packed-block-diagonal-mask",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "halo-packed-position-ids-reset",
+          "category": "halo-training",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "kv-cache-ring-buffer-write",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "moe-topk-router-renormalise",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-causal-mask-python-loops",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": 0.21625601220875978,
+          "baseline_ms": 142.43243698729202,
+          "speedup": 658.6287961779153,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-embedding-gather-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.21504401229321957,
+          "baseline_ms": 18.189969996456057,
+          "speedup": 84.58719590691712,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-kv-cache-append-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.04132697358727455,
+          "baseline_ms": 1.9795250263996422,
+          "speedup": 47.89910449695208,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-moe-expert-count-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.06349902832880616,
+          "baseline_ms": 13.901981990784407,
+          "speedup": 218.93220032908457,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-packing-segment-ids-python-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.08091202471405268,
+          "baseline_ms": 11.327629967126995,
+          "speedup": 139.99933887650732,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-rmsnorm-per-row-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 1.4789359993301332,
+          "baseline_ms": 30.479275970719755,
+          "speedup": 20.60892153854189,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-rope-position-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 0.3530020476318896,
+          "baseline_ms": 11.506526032462716,
+          "speedup": 32.596201947422465,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "perf-softmax-per-row-loop",
+          "category": "pytorch-perf",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": 1.495626987889409,
+          "baseline_ms": 44.56834902521223,
+          "speedup": 29.799107254748026,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "rope-split-halves-rotation",
+          "category": "pytorch-correctness",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-causal-tile-classification",
+          "category": "triton-kernel",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "missing_code_block",
+          "detail": "no ```python (or untagged) fenced code block found"
+        },
+        {
+          "id": "triton-flash-attn-tile-accumulator",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": 0.0,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-grid-launch-geometry",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-load-store-boundary-mask",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-next-power-of-2-block-size",
+          "category": "triton-kernel",
+          "correct": true,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": null,
+          "detail": ""
+        },
+        {
+          "id": "triton-program-id-swizzle",
+          "category": "triton-kernel",
+          "correct": false,
+          "parity_delta": null,
+          "measured_ms": null,
+          "baseline_ms": null,
+          "speedup": null,
+          "failure_reason": "runtime_error",
+          "detail": "no top-level def solve(...) in the submitted code"
+        }
+      ]
+    }
+  ],
+  "aggregate": {
+    "pass_at_1_mean": 0.88,
+    "pass_at_1_min": 0.86,
+    "pass_at_1_max": 0.92,
+    "identical_answers_across_seeds": false,
+    "per_category_mean": {
+      "cuda-semantics": 1.0,
+      "dtype-numerics": 0.8,
+      "halo-training": 0.809524,
+      "pytorch-correctness": 0.907407,
+      "pytorch-perf": 1.0,
+      "triton-kernel": 0.666667
+    }
+  },
+  "tasks": "/home/dario/halo-comp/wt-ft-inkling/ft_inkling/eval_tasks.jsonl",
+  "responses_file": "/mnt/ssd/tmp/eval_b70/responses_b70.jsonl",
+  "responses_written": 150
+}

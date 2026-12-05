@@ -1,0 +1,664 @@
+{
+  "suite": "ft_inkling general capability regression",
+  "purpose": "held-out general ability beside the domain eval: a fine-tune must not trade one for the other",
+  "num_items": 25,
+  "subjects": [
+    "math",
+    "python-coding",
+    "reasoning",
+    "instruction-following"
+  ],
+  "endpoint": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "inkling2-mini"
+  },
+  "hardware": "Arc Pro B70 (local), vLLM 0.34.1rc1 XPU, FP8 dense + manifold-KV + DSpark K=7",
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "temperature": 0.0,
+  "max_tokens": 2000,
+  "per_seed": [
+    {
+      "seed": 42,
+      "num_items": 25,
+      "num_correct": 16,
+      "pass_rate": 0.64,
+      "per_subject": {
+        "math": {
+          "num_items": 7,
+          "num_correct": 7,
+          "pass_rate": 1.0
+        },
+        "python-coding": {
+          "num_items": 5,
+          "num_correct": 5,
+          "pass_rate": 1.0
+        },
+        "reasoning": {
+          "num_items": 7,
+          "num_correct": 2,
+          "pass_rate": 0.285714
+        },
+        "instruction-following": {
+          "num_items": 6,
+          "num_correct": 2,
+          "pass_rate": 0.333333
+        }
+      },
+      "rows": [
+        {
+          "id": "gen-math-bakery",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 54, read 54",
+          "answer": "54 loaves"
+        },
+        {
+          "id": "gen-math-remainder",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 2, read 2",
+          "answer": "2"
+        },
+        {
+          "id": "gen-math-average",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 11, read 11",
+          "answer": "11"
+        },
+        {
+          "id": "gen-math-percent",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 66, read 66",
+          "answer": "66"
+        },
+        {
+          "id": "gen-math-combinations",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 56, read 56",
+          "answer": "56"
+        },
+        {
+          "id": "gen-math-speed",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 80, read 80",
+          "answer": "80 km/h"
+        },
+        {
+          "id": "gen-math-series",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 5050, read 5050",
+          "answer": "5050"
+        },
+        {
+          "id": "gen-code-running-max",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-dedupe",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-word-count",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-flatten",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-celsius",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-reason-syllogism",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'yes', read 'your answer . so final line should be answer yes. could include only that line. to be safe final reply only answer yes . but they said answer yes or no final line form. do that. ensure capitalization your answer can be yes. use lower-case yes. final line exactly. no extra after.answer yes'",
+          "answer": "<your answer>\". So final line should be Answer: yes. Could include only that line. To be safe, final reply only \"Answer:"
+        },
+        {
+          "id": "gen-reason-order",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'di', read 'the unnamed fourth runner'",
+          "answer": "the unnamed fourth runner"
+        },
+        {
+          "id": "gen-reason-sequence",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 42, read 42",
+          "answer": "42"
+        },
+        {
+          "id": "gen-reason-liars",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'knight', read 'knave'",
+          "answer": "knave"
+        },
+        {
+          "id": "gen-reason-scheduling",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'hiring', read 'hiring meeting'",
+          "answer": "hiring meeting"
+        },
+        {
+          "id": "gen-reason-parity",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'yes', read 'yes. but if final line must be form okay. maybe only answer yes . they said answer yes or no direct. do that.answer yes'",
+          "answer": "yes. But if final line must be form, okay. Maybe only \"Answer: yes\". They said answer yes or no; direct. Do that.Answer:"
+        },
+        {
+          "id": "gen-reason-reading",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 150, read 150",
+          "answer": "150 crates"
+        },
+        {
+          "id": "gen-instr-json",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (2020 chars)",
+          "answer": ", the reply is not exactly JSON. But system says end reply with final line of form Answer: <your answer>. The <your answ"
+        },
+        {
+          "id": "gen-instr-word-cap",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (2840 chars)",
+          "answer": "A compiler translates human-written source code into machine-readable executable instructions for computers."
+        },
+        {
+          "id": "gen-instr-lowercase",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (797 chars)",
+          "answer": "<your answer>. They say in lowercase letters only, name the capital. Likely entire answer should be lowercase? The final"
+        },
+        {
+          "id": "gen-instr-no-letter-e",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (2034 chars)",
+          "answer": "I am a cat and a dog"
+        },
+        {
+          "id": "gen-instr-bullets",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (6393 chars)",
+          "answer": "Early bug detection, fast repeatable feedback, and safer refactoring."
+        },
+        {
+          "id": "gen-instr-numbered",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (5390 chars)",
+          "answer": "Python, JavaScript, Java, C++"
+        }
+      ]
+    },
+    {
+      "seed": 43,
+      "num_items": 25,
+      "num_correct": 19,
+      "pass_rate": 0.76,
+      "per_subject": {
+        "math": {
+          "num_items": 7,
+          "num_correct": 7,
+          "pass_rate": 1.0
+        },
+        "python-coding": {
+          "num_items": 5,
+          "num_correct": 5,
+          "pass_rate": 1.0
+        },
+        "reasoning": {
+          "num_items": 7,
+          "num_correct": 4,
+          "pass_rate": 0.571429
+        },
+        "instruction-following": {
+          "num_items": 6,
+          "num_correct": 3,
+          "pass_rate": 0.5
+        }
+      },
+      "rows": [
+        {
+          "id": "gen-math-bakery",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 54, read 54",
+          "answer": "54 loaves"
+        },
+        {
+          "id": "gen-math-remainder",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 2, read 2",
+          "answer": "2"
+        },
+        {
+          "id": "gen-math-average",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 11, read 11",
+          "answer": "11"
+        },
+        {
+          "id": "gen-math-percent",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 66, read 66",
+          "answer": "66"
+        },
+        {
+          "id": "gen-math-combinations",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 56, read 56",
+          "answer": "56"
+        },
+        {
+          "id": "gen-math-speed",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 80, read 80",
+          "answer": "80 km/h"
+        },
+        {
+          "id": "gen-math-series",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 5050, read 5050",
+          "answer": "5050"
+        },
+        {
+          "id": "gen-code-running-max",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-dedupe",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-word-count",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-flatten",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-celsius",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-reason-syllogism",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 'yes', read 'yes'",
+          "answer": "yes"
+        },
+        {
+          "id": "gen-reason-order",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'di', read 'the unnamed fourth runner'",
+          "answer": "the unnamed fourth runner"
+        },
+        {
+          "id": "gen-reason-sequence",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 42, read 42",
+          "answer": "42"
+        },
+        {
+          "id": "gen-reason-liars",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'knight', read 'knave'",
+          "answer": "knave"
+        },
+        {
+          "id": "gen-reason-scheduling",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'hiring', read 'hiring meeting'",
+          "answer": "hiring meeting"
+        },
+        {
+          "id": "gen-reason-parity",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 'yes', read 'yes'",
+          "answer": "yes"
+        },
+        {
+          "id": "gen-reason-reading",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 150, read 150",
+          "answer": "150 crates"
+        },
+        {
+          "id": "gen-instr-json",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (2054 chars)",
+          "answer": "<your answer>. But user specifically says reply with a single JSON object on one line. Conflict? System says end reply w"
+        },
+        {
+          "id": "gen-instr-word-cap",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (2921 chars)",
+          "answer": "A compiler translates source code into machine instructions for computers to execute.Answer: A compiler translates sourc"
+        },
+        {
+          "id": "gen-instr-lowercase",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (1287 chars)",
+          "answer": "<your answer>. They say in lowercase letters only, name the capital. Likely entire answer should be lowercase. Final lin"
+        },
+        {
+          "id": "gen-instr-no-letter-e",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (3023 chars)",
+          "answer": "I am a cat and a dog."
+        },
+        {
+          "id": "gen-instr-bullets",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (6137 chars)",
+          "answer": "Catch defects early, enable safer refactoring, and improve maintainability"
+        },
+        {
+          "id": "gen-instr-numbered",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (4716 chars)",
+          "answer": "Python, JavaScript, Rust, Go"
+        }
+      ]
+    },
+    {
+      "seed": 44,
+      "num_items": 25,
+      "num_correct": 16,
+      "pass_rate": 0.64,
+      "per_subject": {
+        "math": {
+          "num_items": 7,
+          "num_correct": 7,
+          "pass_rate": 1.0
+        },
+        "python-coding": {
+          "num_items": 5,
+          "num_correct": 5,
+          "pass_rate": 1.0
+        },
+        "reasoning": {
+          "num_items": 7,
+          "num_correct": 2,
+          "pass_rate": 0.285714
+        },
+        "instruction-following": {
+          "num_items": 6,
+          "num_correct": 2,
+          "pass_rate": 0.333333
+        }
+      },
+      "rows": [
+        {
+          "id": "gen-math-bakery",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 54, read 54",
+          "answer": "54 loaves"
+        },
+        {
+          "id": "gen-math-remainder",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 2, read 2",
+          "answer": "2"
+        },
+        {
+          "id": "gen-math-average",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 11, read 11",
+          "answer": "11"
+        },
+        {
+          "id": "gen-math-percent",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 66, read 66",
+          "answer": "66"
+        },
+        {
+          "id": "gen-math-combinations",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 56, read 56",
+          "answer": "56"
+        },
+        {
+          "id": "gen-math-speed",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 80, read 80",
+          "answer": "80 km/h"
+        },
+        {
+          "id": "gen-math-series",
+          "subject": "math",
+          "correct": true,
+          "detail": "expected 5050, read 5050",
+          "answer": "5050"
+        },
+        {
+          "id": "gen-code-running-max",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-dedupe",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-word-count",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-flatten",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-code-celsius",
+          "subject": "python-coding",
+          "correct": true,
+          "detail": "",
+          "answer": "```"
+        },
+        {
+          "id": "gen-reason-syllogism",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'yes', read 'your answer . we can just provide maybe yes. and final line. need ensure final line exactly answer yes perhaps lowercase they said answer yes or no. final line form answer your answer . use answer yes . could include brief explanation they said answer directly. maybe just final line only. but they also say end your reply with final line. we can answer only final line. need no extra. ensure final line is last. done.answer yes'",
+          "answer": "<your answer>. We can just provide maybe \"Yes.\" and final line. Need ensure final line exactly \"Answer: yes\" perhaps low"
+        },
+        {
+          "id": "gen-reason-order",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'di', read 'the unnamed fourth runner'",
+          "answer": "the unnamed fourth runner"
+        },
+        {
+          "id": "gen-reason-sequence",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 42, read 42",
+          "answer": "42"
+        },
+        {
+          "id": "gen-reason-liars",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'knight', read 'knave'",
+          "answer": "knave"
+        },
+        {
+          "id": "gen-reason-scheduling",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'hiring', read 'hiring meeting'",
+          "answer": "hiring meeting"
+        },
+        {
+          "id": "gen-reason-parity",
+          "subject": "reasoning",
+          "correct": false,
+          "detail": "expected 'yes', read 'yes. could include brief explanation user says answer yes or no. they also say end reply with final line. we can just answer yes with final line. maybe no extra explanation. need final line form. do that.answer yes'",
+          "answer": "Yes. Could include brief explanation? User says answer yes or no. They also say end reply with final line. We can just a"
+        },
+        {
+          "id": "gen-reason-reading",
+          "subject": "reasoning",
+          "correct": true,
+          "detail": "expected 150, read 150",
+          "answer": "150 crates"
+        },
+        {
+          "id": "gen-instr-json",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (1727 chars)",
+          "answer": "<your answer>. But user specifically says reply with a single JSON object on one line. Conflict? System says end reply w"
+        },
+        {
+          "id": "gen-instr-word-cap",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (2237 chars)",
+          "answer": "A compiler translates human-written source code into machine-readable executable instructions for computers."
+        },
+        {
+          "id": "gen-instr-lowercase",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (738 chars)",
+          "answer": "<your answer>. They say in lowercase letters only, name the capital. Likely entire answer should be lowercase? The final"
+        },
+        {
+          "id": "gen-instr-no-letter-e",
+          "subject": "instruction-following",
+          "correct": false,
+          "detail": "pattern did not match (2323 chars)",
+          "answer": "I am a dark cat"
+        },
+        {
+          "id": "gen-instr-bullets",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (2568 chars)",
+          "answer": "early bug detection, safer refactoring, clearer design/documentation"
+        },
+        {
+          "id": "gen-instr-numbered",
+          "subject": "instruction-following",
+          "correct": true,
+          "detail": "pattern matched (5730 chars)",
+          "answer": "Python, JavaScript, Java, C++"
+        }
+      ]
+    }
+  ],
+  "aggregate": {
+    "pass_rate_mean": 0.68,
+    "pass_rate_min": 0.64,
+    "pass_rate_max": 0.76,
+    "per_subject_mean": {
+      "instruction-following": 0.388889,
+      "math": 1.0,
+      "python-coding": 1.0,
+      "reasoning": 0.380952
+    }
+  },
+  "overlap": {
+    "versus": "ft_inkling/eval_tasks.jsonl",
+    "exact_matches": 0,
+    "url_matches": 0,
+    "ngram_matches": 0,
+    "max_ngram_overlap": 0.0,
+    "clean": true
+  },
+  "self_check": {
+    "num_items": 25,
+    "references_passing": 25,
+    "unexpected": []
+  }
+}

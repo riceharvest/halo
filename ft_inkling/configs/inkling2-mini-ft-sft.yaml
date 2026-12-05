@@ -1,0 +1,56 @@
+# Inkling-2-Mini (24 layers, layers 6-17 looped 3x) — 1x B200 Long-Context LoRA SFT
+# Derived from examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml, on the memory headroom that the
+# Stack A v3 Inkling-2-Mini optimizations free up, to train packed 32k-context trajectories on one
+# B200 GPU. The tok/s and peak-memory figures of that work are its own measurements, not taken here.
+#
+# Launch (local or Modal 1x B200):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/sft.py ft_inkling/configs/inkling2-mini-ft-sft.yaml \
+#     --dataset data/ft_inkling/train.jsonl --report_to=none
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (r=16, alpha=32 on text tower attention projections; experts remain frozen) ---
+use_peft: true
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- data/ft_inkling/train.jsonl
+conversation_field: messages
+# Each row carries its tool schemas under `tools`, and its assistant turns carry the chain of thought as
+# `reasoning_content` beside `content` and the calls as OpenAI-shaped `tool_calls` (the shape
+# ft_inkling/build_superopt_dataset.py writes). A template that renders neither key ignores them, so the
+# conversation still renders; `tools_field` is what hands the schemas to the template that does use them.
+tools_field: tools
+assistant_message_template: "<|message_model|>"
+test_size: 0.05
+dataset_num_proc: 8
+
+# --- Sequence (32k packed long-context, on the headroom the Stack A v3 optimizations free) ---
+packing: true
+max_length: 32768
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 16
+num_train_epochs: 3.0
+seed: 42
+
+# --- Checkpointing, eval & logging ---
+output_dir: checkpoints/inkling2-mini-ft-sft
+save_total_limit: 2
+eval_strategy: steps
+eval_steps: 50
+logging_steps: 1
+report_to: none

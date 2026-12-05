@@ -1,0 +1,103 @@
+# Inkling-2-Mini — Stage 2 offline GRPO / RLVR over the execution verifier reward.
+#
+# Resumes the Stage 1 adapter (`sft_lora_v2.yaml`'s output) and trains it further on
+# prompt/completions/rewards rows built by `ft_inkling/rlvr_reward.py`: G sampled
+# completions per prompt scored 1.0 (all hidden tests pass) / 0.1-or-0.0 (anything
+# else). Offline GRPO is the route because no pinned rollout engine serves Inkling 2
+# (same reason the Muse Spark recipe below uses it); the reward is pre-computed on
+# CPU, so the B200 trains with no rollout server at all.
+#
+# KL guard: `kl_beta: 0.1` scores the policy against its own adapters-disabled
+# reference (PEFT `ADAPTERS_OFF` mode — no separate ref model, no extra memory).
+# With expert adapters frozen (text-tower attention only, same target modules as
+# Stage 1), the KL term is what stops the execution signal from collapsing general
+# capability into degenerate always-pass shapes.
+#
+# Launch (1x H200, after Stage 1; <rows> from rlvr_reward --output). Two shapes of the parser refuse work
+# that looks right: a space-separated override ("CLI overrides must be in --key=value form"), and
+# --dataset altogether ("field type str | list[str] cannot be cast from a string. Set 'dataset' in the
+# YAML config instead"). The rows therefore go where `dataset:` already points -- copy them to
+# data/ft_inkling/grpo_rows.jsonl -- and the launch names no dataset.
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/grpo/offline.py ft_inkling/configs/grpo_rlvr_v1.yaml \
+#     --resume_from_checkpoint=<staged Stage-1 adapter, see ft_inkling/day4_grpo_pilot.py stage-adapter> \
+#     --output_dir=<a fresh directory> --report_to=none
+#
+# Resume through --resume_from_checkpoint, not --model_name_or_path: the trainer builds the base from
+# model_name_or_path and then restores the checkpoint's adapter onto it (transformers'
+# `load_adapter(..., is_trainable=True)`), which is the only path that keeps the Stage-1 weights *and*
+# trains them. Point model_name_or_path at the checkpoint directory instead and the adapter inside it
+# is never loaded, so the run would quietly GRPO the base model.
+
+# --- Model (overridden on the CLI to the Stage 1 checkpoint; base id as fallback) ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (same text-tower attention targets as Stage 1; the checkpoint's adapters load, then keep training) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset (the rlvr_reward row builder writes this file: prompt/completions/rewards) ---
+dataset:
+- data/ft_inkling/grpo_rows.jsonl
+test_size: 0.05
+
+# --- Offline GRPO hyperparameters (G=8 groups, KL-guarded, degenerate groups dropped) ---
+loss_type: dapo
+advantage_method: quantile_norm
+drop_degenerate_groups: true
+kl_beta: 0.1
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+use_chunked_grpo_logprobs: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+
+# --- Sequence lengths (execution prompts are short; completions hold one code block) ---
+# max_completion_length is the rollout bound, not a training cap: the sampling pass draws every
+# completion at exactly this value (ft_inkling/day4_grpo_pilot.py --max-new-tokens), so no completion
+# is ever truncated on its way into the trainer. Halo tokenizes a completion with the tokenizer's own
+# truncation side, which would cut a trailing code block away and train tokens against a reward scored
+# on a different string; keeping the two numbers equal is what avoids that.
+#
+# What the bound costs, measured on the 50-task bank at 6144 (stage1_eval50_full_decode.jsonl):
+# completions above 2048 are 23 of 48, of which 18 are the truncation failures that stay failures at any
+# longer bound and 5 are passes -- so this bound gives up 5 of 30 passes, 62.5 % -> 52.1 %, and buys a
+# 3x cheaper rollout step. Raising it is a spend decision: at 0.21424 s/step for a batch of 32 on one
+# H200, 6144 costs 1316 s per batch against 439 s here.
+max_prompt_length: 2048
+max_completion_length: 2048
+
+# --- Output ---
+output_dir: checkpoints/inkling2-mini-grpo-rlvr-v1
+save_steps: 50
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

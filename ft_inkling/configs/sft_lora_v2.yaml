@@ -1,0 +1,56 @@
+# Inkling-2-Mini — Stage 1 LoRA SFT, championship recipe v2 (RL-ready base).
+#
+# What changed from `inkling2-mini-ft-sft.yaml`: warmup 16 -> 3 steps, epochs 3 -> 2,
+# and the LoRA rank/alpha/gradient-accumulation made explicit (r=16, alpha=32,
+# accumulation 2) so Stage 2 GRPO resumes the exact adapter it trained. Everything
+# else (frozen experts, 32k packed rows, LR 1e-4 cosine, seed 42) is untouched.
+#
+# Launch (local or Modal 1x B200; Stage 2 resumes `output_dir` below):
+#   CUDA_VISIBLE_DEVICES=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#     python scripts/training/sft.py ft_inkling/configs/sft_lora_v2.yaml \
+#     --dataset <train jsonl> --report_to=none
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (r=16, alpha=32 on text tower attention projections; experts remain frozen) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- data/ft_inkling/train.jsonl
+conversation_field: messages
+tools_field: tools
+assistant_message_template: "<|message_model|>"
+test_size: 0.05
+dataset_num_proc: 8
+
+# --- Sequence (32k packed long-context; packed accumulation keeps the step whole) ---
+packing: true
+max_length: 32768
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 2
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR (conservative: short warmup, cosine decay, fixed seed) ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 3
+num_train_epochs: 2.0
+seed: 42
+
+# --- Checkpointing, eval & logging (the adapter Stage 2 resumes lives here) ---
+output_dir: checkpoints/inkling2-mini-sft-lora-v2
+save_total_limit: 2
+eval_strategy: steps
+eval_steps: 50
+logging_steps: 1
+report_to: none

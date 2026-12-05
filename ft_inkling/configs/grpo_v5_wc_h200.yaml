@@ -1,0 +1,28 @@
+# Inkling-2-Mini — Stage 2 Contrastive Offline GRPO v5 (White Circle gated: r_task * r_wc, 65 G=4 groups).
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+dataset:
+- data/ft_inkling/offline_grpo_v5_wc.jsonl
+max_prompt_length: 4096
+max_completion_length: 8192
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+kl_beta: 0.1
+learning_rate: 5.0e-06
+lr_scheduler_type: cosine
+num_train_epochs: 2
+bf16: true
+seed: 42
+logging_steps: 1
+output_dir: outputs/ft-inkling-grpo-v5-wc
