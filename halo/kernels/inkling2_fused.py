@@ -457,7 +457,9 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
         rstd = torch.empty((N, K), device=b_3d.device, dtype=torch.float32)
         scores = torch.empty((N, K, Q), device=b_3d.device, dtype=torch.float32)
         if N > 0 and K > 0:
-            _bar_fwd_scores_kernel[(N, K)](b_3d, p_2d, q_2d, rstd, scores, N, K, K_prev, Q, scale, eps, H=H, BLOCK_H=block_h)
+            _bar_fwd_scores_kernel[(N, K)](
+                b_3d, p_2d, q_2d, rstd, scores, N, K, K_prev, Q, scale, eps, H=H, BLOCK_H=block_h, num_warps=8
+            )
         weights = torch.softmax(scores, dim=-2)
         out = torch.empty((N, Q, H), device=b_3d.device, dtype=torch.float32)
         if N > 0 and Q > 0:
@@ -500,7 +502,7 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             dp = torch.empty((N, H), device=b_3d.device, dtype=p_2d.dtype) if ctx.has_partial else b_3d.view(-1, H)
             if N > 0 and K > 0:
                 _bar_bwd_dx_kernel[(N, K)](
-                    b_3d, p_2d, q_2d, rstd, weights, ds, dout_3d, db, dp, N, K, K_prev, Q, H=H, BLOCK_H=ctx.block_h
+                    b_3d, p_2d, q_2d, rstd, weights, ds, dout_3d, db, dp, N, K, K_prev, Q, H=H, BLOCK_H=ctx.block_h, num_warps=8
                 )
 
         dq = None
