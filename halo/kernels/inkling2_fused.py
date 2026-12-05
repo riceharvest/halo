@@ -723,7 +723,7 @@ class _FusedShortConv(torch.autograd.Function):
         out = torch.empty_like(x)
         if B > 0 and S > 0 and H > 0:
             block_d = _SHORT_CONV_STATIC_BLOCK_H if is_static else min(128, triton.next_power_of_2(head_dim))
-            block_t = _SHORT_CONV_STATIC_BLOCK_T
+            block_t = 8
             n_d_blocks = triton.cdiv(head_dim, block_d)
             _short_conv_fwd_kernel[(triton.cdiv(S, block_t), B * num_heads * n_d_blocks)](
                 x,
@@ -745,6 +745,7 @@ class _FusedShortConv(torch.autograd.Function):
                 HAS_POS=has_pos,
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,
+                num_warps=4,
             )
 
         ctx.save_for_backward(x, ws_c, wd_c, pos)
@@ -776,7 +777,7 @@ class _FusedShortConv(torch.autograd.Function):
         if needs_x:
             dx = torch.empty_like(x)
             if B > 0 and S > 0 and H > 0:
-                _short_conv_bwd_dx_kernel[(triton.cdiv(S, block_t), B * num_heads * n_d_blocks)](
+                _short_conv_bwd_dx_kernel[(triton.cdiv(S, 8), B * num_heads * n_d_blocks)](
                     dout,
                     ws_c,
                     wd_c if wd_c is not None else x,
@@ -792,8 +793,9 @@ class _FusedShortConv(torch.autograd.Function):
                     K=K,
                     IS_STATIC=is_static,
                     HAS_POS=has_pos,
-                    BLOCK_T=block_t,
+                    BLOCK_T=8,
                     BLOCK_D=block_d,
+                    num_warps=4,
                 )
 
         if needs_ws or needs_wd or needs_b:
