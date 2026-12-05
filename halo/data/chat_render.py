@@ -628,6 +628,26 @@ def _probe_fast_token_segments(
     )
     if got_ids != ref_ids:
         return None
+    if segs["sys_head"] is not None and segs["sys_to_user"] is not None:
+        sys_probe = [{"role": "system", "content": "You are helpful."}] + probe[:2]
+        sys_rendered = fast.render(sys_probe)
+        if sys_rendered is None:
+            segs["sys_head"] = None
+            segs["sys_to_user"] = None
+        else:
+            sys_ref = tokenize_rendered(tokenizer, sys_rendered, truncation=False, padding=False)["input_ids"]
+            sys_got = (
+                segs["sys_head"]
+                + _enc("You are helpful.")
+                + segs["sys_to_user"]
+                + _enc("q0")
+                + segs["user_to_asst"]
+                + _enc("a0")
+                + segs["tail_after_asst"]
+            )
+            if sys_got != sys_ref:
+                segs["sys_head"] = None
+                segs["sys_to_user"] = None
     return segs
 
 
@@ -658,6 +678,9 @@ def _try_fast_tokenize_training_conversation(
     segs = cache["segs"]
     if segs is None:
         return None
+    if "special_tokens" not in cache:
+        cache["special_tokens"] = tuple(t for t in getattr(tokenizer, "all_special_tokens", ()) if t)
+    special_tokens = cache["special_tokens"]
 
     # Validate turns + boundary-merge safety (non-empty strings with no leading/trailing whitespace or special-token delims)
     contents: list[str] = []
@@ -669,7 +692,7 @@ def _try_fast_tokenize_training_conversation(
         c = m.get("content")
         if type(c) is not str or not c or c[0].isspace() or c[-1].isspace() or c[0] in "<>|" or c[-1] in "<>|":
             return None
-        if "<think>" in c or "</think>" in c or "<|" in c or "|>" in c:
+        if "<think>" in c or "</think>" in c or "<|" in c or "|>" in c or any(sp in c for sp in special_tokens):
             return None
         if idx == 0 and r == "system":
             if segs["sys_head"] is None or len(conv) < 2:
