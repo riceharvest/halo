@@ -26,8 +26,10 @@ def centered_rms_norm_enabled() -> bool:
 
 
 def _num_warps_for_block(block_size: int) -> int:
-    if block_size <= 2048:
+    if block_size <= 1024:
         return 4
+    if block_size <= 2048:
+        return 8
     if block_size <= 16384:
         return 16
     return 32
