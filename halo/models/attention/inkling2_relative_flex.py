@@ -19,13 +19,14 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
+
 
 def inkling_far_backend() -> str:
     raw = (os.environ.get("HALO_INKLING_FAR_BACKEND") or "").strip().lower() or "auto"
     return raw if raw in ("auto", "flash", "triton") else "auto"
 
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu
-from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,9 @@ def _bounds_mask_mod(lower: torch.Tensor, upper: torch.Tensor, valid: torch.Tens
     return mask_mod
 
 
-def _block_mask(lower: torch.Tensor, upper: torch.Tensor, valid: torch.Tensor, *, block_size: int = _TILE) -> BlockMask:
+def _block_mask(
+    lower: torch.Tensor, upper: torch.Tensor, valid: torch.Tensor, *, block_size: int = _TILE
+) -> BlockMask:
     """``lower``, ``upper`` and ``valid`` are int32 ``[batch, seq]``: the inclusive key bounds of every query and the
     keys any query may read."""
     batch, length = lower.shape
@@ -214,62 +217,40 @@ def _fa3_available() -> bool:
 
 
 def _far_region_on_fa3(device: torch.device) -> bool:
-    """Whether the far region's causal triangle runs Hopper FlashAttention-3 (:class:`_FarFA3WithLSEGrad`)."""
-    if inkling_far_backend() == "triton":
-        return False
-    if device.type != "cuda" or not is_hopper_gpu():
-        return False
-    if not _fa3_available():
-        return False
-    if torch.are_deterministic_algorithms_enabled():
-        return False
-    return True
+    return (
+        inkling_far_backend() != "triton"
+        and device.type == "cuda"
+        and is_hopper_gpu()
+        and _fa3_available()
+        and not torch.are_deterministic_algorithms_enabled()
+    )
 
 
 def _far_region_on_fa4(device: torch.device) -> bool:
-    """Whether the far region's ``score_mod=None`` call asks FlexAttention for its CuTe DSL FlashAttention-4 template.
-
-    ``HALO_INKLING_FAR_BACKEND=auto`` takes it where PyTorch can run this call and keeps Triton where it cannot: off
-    CUDA, on a GPU before Blackwell, with no ``flash_attn.cute``, or under deterministic algorithms (that backward
-    refuses a block mask). A call that records a gradient takes it too, forward-only through FlexAttention and then
-    through :class:`_FarFA4WithLSEGrad`, whose backward hands the region's ``dLSE`` to the CuTe backward — the one
-    subtraction PyTorch's own FlashAttention backward refuses today. An explicit ``flash`` that cannot be honoured
-    raises at the first call, the load-time warm-up, instead of leaving the run on a kernel ruled out."""
     pinned = inkling_far_backend()
     if pinned == "triton":
         return False
-    unmet = []
-    if device.type != "cuda":
-        unmet.append(f"the call is on {device.type}")
-    if not is_blackwell_gpu():
-        unmet.append("the GPU is not Blackwell (SM100+)")
-    if not _fa4_available():
-        unmet.append("flash_attn.cute (flash-attn-4) is not importable")
-    if torch.are_deterministic_algorithms_enabled():
-        unmet.append("deterministic algorithms are on, whose backward the template refuses over a block mask")
-    if pinned == "flash" and unmet:
-        raise ValueError(
-            f"HALO_INKLING_FAR_BACKEND=flash asks the far region for FlexAttention's CuTe DSL FlashAttention-4 "
-            f"backend, which cannot run this call: {'; '.join(unmet)}. Unset it, or set it to triton."
+    unmet = [
+        msg
+        for cond, msg in (
+            (device.type != "cuda", f"device={device.type}"),
+            (not is_blackwell_gpu(), "not Blackwell"),
+            (not _fa4_available(), "no flash_attn.cute"),
+            (torch.are_deterministic_algorithms_enabled(), "deterministic_algorithms"),
         )
+        if cond
+    ]
+    if pinned == "flash" and unmet:
+        raise ValueError(f"HALO_INKLING_FAR_BACKEND=flash unavailable: {'; '.join(unmet)}")
     return not unmet
 
 
 def _far_region_is_one_triangle(position_ids: torch.Tensor, padding_mask: torch.Tensor | None, length: int) -> bool:
-    """Whether a full-attention layer's far region is the causal triangle of ``(query[shift:], key[:-shift])``, which is
-    what the FlashAttention-4 backward runs: every row one document ``[0, length)`` and no padding, so each query ``q``
-    reaches exactly the keys ``[0, q - shift]``.
-
-    A packed row (documents restarting at a position 0) or a padding mask narrows some query's bounds below that
-    triangle, and the CuTe backward takes no mask of its own: those rows keep the far region on the Triton tiles, whose
-    ``score_mod``/``mask_mod`` carry the bounds. Read once per forward, on the ``position_ids`` the layers share, so the
-    host reads this batch once and no layer syncs on it."""
     cached = getattr(position_ids, _FAR_TRIANGLE_ATTR, None)
     if cached is not None and cached[0] is padding_mask:
         return cached[1]
     unpadded = padding_mask is None or bool(padding_mask.bool().all())
-    single = bool((position_ids == torch.arange(length, device=position_ids.device)).all())
-    value = unpadded and single
+    value = unpadded and bool((position_ids == torch.arange(length, device=position_ids.device)).all())
     setattr(position_ids, _FAR_TRIANGLE_ATTR, (padding_mask, value))
     return value
 
@@ -277,52 +258,16 @@ def _far_region_is_one_triangle(position_ids: torch.Tensor, padding_mask: torch.
 def _region_kernel_options(
     device: torch.device, dtype: torch.dtype, identity_score_mod: bool, records_grad: bool
 ) -> dict | None:
-    """One region's ``kernel_options``: nothing for fp32 or Hopper (where PyTorch's default FlexAttention tiles are
-    1.71x faster than the SM100-constrained tiles), the FlashAttention-4 template for a far region on Blackwell, and
-    the SM100 Triton tiles otherwise."""
     if dtype == torch.float32:
         return None
     if identity_score_mod and not records_grad and _far_region_on_fa4(device):
         return _FA4_KERNEL_OPTIONS
-    if device.type == "cuda" and is_hopper_gpu():
-        return None
-    return _KERNEL_OPTIONS
+    return None if (device.type == "cuda" and is_hopper_gpu()) else _KERNEL_OPTIONS
 
 
 class _FarFA4WithLSEGrad(torch.autograd.Function):
-    """A far region's FlashAttention-4 call, forward and backward, with the region's ``dLSE``.
-
-    A region's normalizer is one term of the sink merge, so the merge differentiates through ``LSE``. Write ``P`` for the
-    region's row-normalized scores, ``O = P V`` and ``LSE = logsumexp(S)``: the merged loss's derivative reaches the
-    region's scores as
-
-        ``dS_ij = P_ij (dO_i . V_j - D_i + dLSE_i)``,  ``D_i = sum_j P_ij (dO_i . V_j) = dO_i . O_i``,
-
-    where the third term is ``dLSE``'s own derivative, ``d LSE_i / dS_ij = P_ij``. Standard attention backward computes
-    ``dS_ij = P_ij (dO_i . V_j - delta_i)`` with ``delta_i`` the row's own average of ``dO . V``, which is ``dO_i . O_i``,
-    so the region's ``dLSE`` is exactly one subtraction in ``delta`` and no second attention pass:
-    ``delta_i = (dO_i . O_i) - dLSE_i``. It cannot be folded into ``dO`` or ``V`` instead: any such fold stays a
-    *centered* score change (``sum_j P_ij (dO_i . V_j - D_i) = 0`` on every row), and ``dLSE``'s term is not — which is
-    why this belongs in ``delta``, and why FlashAttention-4's backward forms ``delta`` itself and takes the operand of
-    that subtraction as its ``dlse``. FlexAttention's CuTe template refuses the gradient only for want of that
-    argument, so this Function runs the template forward-only and hands ``dlse`` to the CuTe backward.
-
-    ``shift`` is the far region's key shift: the region reaches the keys ``[0, q - shift]``, so its backward is the
-    causal triangle of ``(query[shift:], key[:-shift])`` — the mask the CuTe backward carries natively. A row that is
-    one document with no padding is exactly that triangle (:func:`_far_region_is_one_triangle`); any other keeps the
-    Triton tiles.
-    """
-
     @staticmethod
-    def forward(
-        ctx,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        scale: float,
-        block_mask: BlockMask,
-        shift: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(ctx, query, key, value, scale: float, block_mask: BlockMask, shift: int):
         with torch.no_grad():
             if query.device.type == "cuda":
                 out, lse = _fa4_attention_forward(query, key, value, scale, shift)
@@ -340,29 +285,17 @@ class _FarFA4WithLSEGrad(torch.autograd.Function):
                 )
                 out, lse = out.contiguous(), aux.lse.contiguous()
         ctx.save_for_backward(query, key, value, out, lse)
-        ctx.scale = scale
-        ctx.shift = shift
+        ctx.scale, ctx.shift = scale, shift
         return out, lse
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor, dlse: torch.Tensor) -> tuple:
         query, key, value, out, lse = ctx.saved_tensors
-        d_query, d_key, d_value = _fa4_attention_backward(
-            query, key, value, out, lse, dout, dlse, ctx.scale, ctx.shift
-        )
-        return d_query, d_key, d_value, None, None, None
+        dq, dk, dv = _fa4_attention_backward(query, key, value, out, lse, dout, dlse, ctx.scale, ctx.shift)
+        return dq, dk, dv, None, None, None
 
 
-def _fa4_attention_forward(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-    shift: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """FlashAttention-4's CuTe forward over a far region's causal triangle, scaled and shifted: ``query[shift:]``
-    against ``key[:-shift]``, ``causal=True``. Rows before ``shift`` reach no far key, so their output is zero and
-    their logsumexp is ``-inf``."""
+def _fa4_attention_forward(query, key, value, scale: float, shift: int) -> tuple[torch.Tensor, torch.Tensor]:
     interface = importlib.import_module("flash_attn.cute.interface")
     kept = key.shape[2] - shift
     out_far, lse_far, *_ = interface._flash_attn_fwd(
@@ -373,28 +306,16 @@ def _fa4_attention_forward(
         causal=True,
         return_lse=True,
     )
-    out = torch.nn.functional.pad(out_far.transpose(1, 2), (0, 0, shift, 0))
-    lse = torch.nn.functional.pad(lse_far, (shift, 0), value=float("-inf"))
-    return out.contiguous(), lse.contiguous()
+    return (
+        torch.nn.functional.pad(out_far.transpose(1, 2), (0, 0, shift, 0)).contiguous(),
+        torch.nn.functional.pad(lse_far, (shift, 0), value=float("-inf")).contiguous(),
+    )
 
 
-def _fa4_attention_backward(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    out: torch.Tensor,
-    lse: torch.Tensor,
-    dout: torch.Tensor,
-    dlse: torch.Tensor,
-    scale: float,
-    shift: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """FlashAttention-4's CuTe backward over a far region's causal triangle, scaled and shifted: ``query[shift:]``
-    against ``key[:-shift]``, ``causal=True``. Rows before ``shift`` reach no far key and keys past that slice reach no
-    far query, so their gradients are zero and the slice is padded back."""
+def _fa4_attention_backward(query, key, value, out, lse, dout, dlse, scale: float, shift: int):
     interface = importlib.import_module("flash_attn.cute.interface")
     kept = key.shape[2] - shift
-    d_query, d_key, d_value = interface._flash_attn_bwd(
+    dq, dk, dv = interface._flash_attn_bwd(
         query[:, :, shift:].transpose(1, 2).contiguous(),
         key[:, :, :kept].transpose(1, 2).contiguous(),
         value[:, :, :kept].transpose(1, 2).contiguous(),
@@ -406,31 +327,15 @@ def _fa4_attention_backward(
         dlse=dlse[:, :, shift:].contiguous(),
     )
     return (
-        torch.nn.functional.pad(d_query.transpose(1, 2), (0, 0, shift, 0)),
-        torch.nn.functional.pad(d_key.transpose(1, 2), (0, 0, 0, key.shape[2] - kept)),
-        torch.nn.functional.pad(d_value.transpose(1, 2), (0, 0, 0, value.shape[2] - kept)),
+        torch.nn.functional.pad(dq.transpose(1, 2), (0, 0, shift, 0)),
+        torch.nn.functional.pad(dk.transpose(1, 2), (0, 0, 0, key.shape[2] - kept)),
+        torch.nn.functional.pad(dv.transpose(1, 2), (0, 0, 0, value.shape[2] - kept)),
     )
 
 
 class _FarFA3WithLSEGrad(torch.autograd.Function):
-    """A far region's Hopper FlashAttention-3 call, forward and backward, with exact ``dLSE`` propagation.
-
-    Standard FA3 backward computes ``delta_i = dO_i . O_i`` internally and does not expose a ``dlse`` argument.
-    Because ``O`` is read *only* to form ``delta_i``, passing ``out_adj = O - (dLSE / ||dO||^2) * dO`` yields
-    ``dO_i . out_adj_i = dO_i . O_i - dLSE_i`` identically. For any softmax-merged region,
-    ``|dLSE_i| = |<dO_i, O_i - O_merged_i>| <= ||dO_i|| * ||O_i - O_merged_i||``, so Cauchy-Schwarz bounds the
-    correction norm by ``||O_i - O_merged_i|| = O(1)`` and guarantees ``dO_i = 0 => dLSE_i = 0``.
-    """
-
     @staticmethod
-    def forward(
-        ctx,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        scale: float,
-        shift: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(ctx, query, key, value, scale: float, shift: int):
         fa3 = importlib.import_module("flash_attn_interface")
         kept = key.shape[2] - shift
         q_far = query[:, :, shift:].transpose(1, 2).contiguous()
@@ -440,15 +345,26 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
             q_far,
             k_far,
             v_far,
-            None, None,  # k_new, v_new
-            None,  # qv
-            None,  # out
-            None, None, None,  # cu_seqlens_q/k/k_new
-            None, None,  # seqused_q/k
-            None, None,  # max_seqlen_q/k
-            None, None, None,  # page_table, kv_batch_idx, leftpad_k
-            None, None, None,  # rotary_cos/sin, seqlens_rotary
-            None, None, None,  # q/k/v_descale
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
             scale,
             causal=True,
             window_size_left=-1,
@@ -462,9 +378,7 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
         out = torch.nn.functional.pad(out_far.transpose(1, 2), (0, 0, shift, 0)).contiguous()
         lse = torch.nn.functional.pad(lse_far, (shift, 0), value=float("-inf")).contiguous()
         ctx.save_for_backward(q_far, k_far, v_far, out_far, lse_far)
-        ctx.scale = scale
-        ctx.shift = shift
-        ctx.kv_len = key.shape[2]
+        ctx.scale, ctx.shift, ctx.kv_len = scale, shift, key.shape[2]
         return out, lse
 
     @staticmethod
@@ -473,14 +387,12 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
         q_far, k_far, v_far, out_far, lse_far = ctx.saved_tensors
         shift = ctx.shift
         dout_far = dout[:, :, shift:].transpose(1, 2).contiguous()
-        dlse_far = dlse[:, :, shift:].transpose(1, 2).float()  # [B, S_far, H]
+        dlse_far = dlse[:, :, shift:].transpose(1, 2).float()
         dout_f = dout_far.float()
         dout_sq = (dout_f * dout_f).sum(dim=-1, keepdim=True)
         coef = torch.where(dout_sq > 0, dlse_far.unsqueeze(-1) / dout_sq.clamp_min(1e-30), 0.0)
         out_adj = (out_far.float() - coef * dout_f).to(out_far.dtype).contiguous()
-        dq = torch.empty_like(q_far)
-        dk = torch.empty_like(k_far)
-        dv = torch.empty_like(v_far)
+        dq, dk, dv = torch.empty_like(q_far), torch.empty_like(k_far), torch.empty_like(v_far)
         fa3._flash_attn_backward(
             dout_far,
             q_far,
@@ -488,9 +400,12 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
             v_far,
             out_adj,
             lse_far,
-            None, None,
-            None, None,
-            None, None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
             dq,
             dk,
             dv,
@@ -514,15 +429,9 @@ class _FarFA3WithLSEGrad(torch.autograd.Function):
 def _merge_region_softmax(
     outputs: list[torch.Tensor], normalizers: list[torch.Tensor], sinks: torch.Tensor
 ) -> torch.Tensor:
-    """Merge normalised region outputs + LSEs with the sink column (logit ``sink``, value zero) in fp32.
-
-    Single-region calls take the direct ``sigmoid(lse - sink)`` fast path. Multi-region calls compute a NaN-safe
-    3-way softmax where empty regions (``lse == -inf``) contribute zero weight.
-    """
     sink = sinks.squeeze(-1).float()
     if len(outputs) == 1:
-        sink_share = torch.sigmoid(normalizers[0] - sink)
-        return outputs[0] * sink_share.unsqueeze(-1)
+        return outputs[0] * torch.sigmoid(normalizers[0] - sink).unsqueeze(-1)
     centre = sink
     for lse in normalizers:
         centre = torch.maximum(centre, lse)
@@ -537,8 +446,6 @@ def _merge_region_softmax(
 
 
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
-    """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
-    come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
     mask = flash_attention_mask if q_length == kv_length else eager_mask
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
@@ -557,12 +464,6 @@ def inkling2_relative_flex_attention(
     position_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
-    ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
-
-    Full-attention layers split their mask at ``max(_FAR_BAND, rel_extent)``: the near band runs ``score_mod`` over the
-    relative logits while the far region runs ``score_mod=None``, which asks for FlexAttention's FlashAttention-4
-    template wherever PyTorch can run it, and both are merged with the sink column in fp32."""
     if position_bias is None and sinks is None:
         return inkling2_modeling.eager_attention_forward(
             module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs
@@ -583,47 +484,39 @@ def inkling2_relative_flex_attention(
     if dropout:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes no attention dropout, got {dropout}.")
     if position_bias is None or sinks is None:
-        raise ValueError(
-            f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
-            f"sinks; this call passes one of them."
-        )
+        raise ValueError(f"{INKLING2_RELATIVE_FLEX} requires both position_bias and sinks.")
     extent = position_bias.shape[-1]
     if position_bias.shape != (batch, query.shape[1], length, extent):
         raise ValueError(
-            f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
-            f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
+            f"{INKLING2_RELATIVE_FLEX} expected position_bias {(batch, query.shape[1], length, extent)}, got {tuple(position_bias.shape)}"
         )
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
-        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+        raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got {tuple(attention_mask.shape)}.")
     band = None if sliding_window is not None else max(_FAR_BAND, extent)
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length, band)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
         position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
             1, 2
         )
     else:
-        # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
         query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
     if records_grad:
-        # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
     outputs, normalizers = [], []
-    # The far region runs on FlashAttention-4 forward-only, or — recording a gradient — through the bridge, whose
-    # backward runs it as the causal triangle of its shifted views. That is the region's mask for an unpacked, unpadded
-    # row and only for one; the test reads this batch once, on the position_ids the layers share. fp32 keeps the Triton
-    # tiles, as its call does off the bridge.
     fa4_far = query.dtype != torch.float32 and _far_region_on_fa4(query.device)
     fa3_far = not fa4_far and query.dtype != torch.float32 and _far_region_on_fa3(query.device)
     far_shift = band if (fa4_far or fa3_far) else None
-    if (fa4_far or fa3_far) and not _far_region_is_one_triangle(position_ids, attention_mask, length):
-        if records_grad or fa3_far:
-            far_shift = None
+    if (
+        (fa4_far or fa3_far)
+        and not _far_region_is_one_triangle(position_ids, attention_mask, length)
+        and (records_grad or fa3_far)
+    ):
+        far_shift = None
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         for region, block_mask in enumerate(block_masks):
             bias = _region_bias(position_bias, region == 0, records_grad)
@@ -647,14 +540,12 @@ def inkling2_relative_flex_attention(
                     kernel_options=opts,
                 )
                 lse = aux.lse
-            out_f = out[:, :, :length].float()
-            lse_f = lse[:, :, :length].float()
+            out_f, lse_f = out[:, :, :length].float(), lse[:, :, :length].float()
             if len(block_masks) > 1:
                 out_f = out_f.masked_fill(torch.isneginf(lse_f).unsqueeze(-1), 0.0)
             outputs.append(out_f)
             normalizers.append(lse_f)
-    out = _merge_region_softmax(outputs, normalizers, sinks).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    return _merge_region_softmax(outputs, normalizers, sinks).to(query.dtype).transpose(1, 2).contiguous(), None
 
 
 def register_inkling2_relative_flex() -> str:

@@ -24,9 +24,14 @@ import triton.language as tl
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
+from halo.kernels.fused_glu import can_pack_gate_up, packed_gate_up_linear, resolve_fused_glu_mul
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
 
 _CENTERED_RMS_NORM_ENABLED = env_flag("HALO_CENTERED_RMS_NORM", True)
 _MAX_FUSED_SIZE = 65536
+
 
 def centered_rms_norm_enabled() -> bool:
     return _CENTERED_RMS_NORM_ENABLED
@@ -72,39 +77,7 @@ def _centered_rms_norm_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _centered_rms_norm_bwd_dx_only_kernel(
-    x_ptr,
-    w_ptr,
-    dy_ptr,
-    rstd_ptr,
-    dx_ptr,
-    n_rows,
-    n_cols,
-    stride_x,
-    stride_dy,
-    stride_dx,
-    offset,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Fast backward when `weight` is frozen (e.g. LoRA): 1 CTA per row, no `dW` buffer or reduction."""
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < n_cols
-
-    x_row = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-    dy_row = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
-    w_row = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    rstd = tl.load(rstd_ptr + row)
-
-    x_hat = x_row * rstd
-    m = dy_row * (offset + w_row)
-    dot = tl.sum(m * x_hat, axis=0) / n_cols
-    dx_row = rstd * (m - dot * x_hat)
-    tl.store(dx_ptr + row * stride_dx + cols, dx_row, mask=mask)
-
-
-@triton.jit(do_not_specialize=["n_rows"])
-def _centered_rms_norm_bwd_dx_dw_kernel(
+def _centered_rms_norm_bwd_kernel(
     x_ptr,
     w_ptr,
     dy_ptr,
@@ -119,36 +92,30 @@ def _centered_rms_norm_bwd_dx_dw_kernel(
     stride_partial_dw,
     offset,
     COMPUTE_DX: tl.constexpr,
+    COMPUTE_DW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Persistent backward computing partial `dW` (and optionally `dX`) across strided rows."""
     pid = tl.program_id(0).to(tl.int64)
     n_progs = tl.num_programs(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < n_cols
-
-    w_row = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    scale = offset + w_row
+    scale = offset + tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dw_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
     row = pid
     while row < n_rows:
         x_row = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         dy_row = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
-
         x_hat = x_row * rstd
-        dw_acc += dy_row * x_hat
-
+        if COMPUTE_DW:
+            dw_acc += dy_row * x_hat
         if COMPUTE_DX:
             m = dy_row * scale
             dot = tl.sum(m * x_hat, axis=0) / n_cols
-            dx_row = rstd * (m - dot * x_hat)
-            tl.store(dx_ptr + row * stride_dx + cols, dx_row, mask=mask)
-
+            tl.store(dx_ptr + row * stride_dx + cols, rstd * (m - dot * x_hat), mask=mask)
         row += n_progs
-
-    tl.store(partial_dw_ptr + pid * stride_partial_dw + cols, dw_acc, mask=mask)
+    if COMPUTE_DW:
+        tl.store(partial_dw_ptr + pid * stride_partial_dw + cols, dw_acc, mask=mask)
 
 
 class _CenteredRMSNormFn(torch.autograd.Function):
@@ -208,18 +175,22 @@ class _CenteredRMSNormFn(torch.autograd.Function):
 
         if not need_dw:
             dx_2d = torch.empty_like(x_2d)
-            _centered_rms_norm_bwd_dx_only_kernel[(n_rows,)](
+            _centered_rms_norm_bwd_kernel[(n_rows,)](
                 x_2d,
                 weight,
                 dy_2d,
                 rstd,
                 dx_2d,
+                x_2d,
                 n_rows,
                 n_cols,
                 x_2d.stride(0),
                 dy_2d.stride(0),
                 dx_2d.stride(0),
+                1,
                 ctx.offset,
+                COMPUTE_DX=True,
+                COMPUTE_DW=False,
                 BLOCK_SIZE=block_size,
                 num_warps=num_warps,
             )
@@ -230,7 +201,7 @@ class _CenteredRMSNormFn(torch.autograd.Function):
         partial_dw = torch.empty((n_progs, n_cols), device=x_2d.device, dtype=torch.float32)
         dx_2d = torch.empty_like(x_2d) if need_dx else x_2d
 
-        _centered_rms_norm_bwd_dx_dw_kernel[(n_progs,)](
+        _centered_rms_norm_bwd_kernel[(n_progs,)](
             x_2d,
             weight,
             dy_2d,
@@ -245,6 +216,7 @@ class _CenteredRMSNormFn(torch.autograd.Function):
             partial_dw.stride(0),
             ctx.offset,
             COMPUTE_DX=need_dx,
+            COMPUTE_DW=True,
             BLOCK_SIZE=block_size,
             num_warps=num_warps,
         )
@@ -269,10 +241,6 @@ def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, offset:
     normed = x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + eps)
     return (normed * (offset + weight.float())).type_as(x)
 
-from halo.kernels.fused_glu import can_pack_gate_up, packed_gate_up_linear, resolve_fused_glu_mul
-from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
-from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -281,70 +249,66 @@ _GLU_MUL_CACHE_ATTR = "_halo_muse_glimmer_glu_mul"
 _UNRESOLVED = object()
 
 
-def _install_centered_rms_norm() -> bool:
-    cls = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
+def _patch_forward(cls, expected_params: tuple[str, ...], make_wrapper) -> bool:
     stock = cls.forward
     if getattr(stock, _PATCHED_ATTR, False):
         return False
-    verify_upstream_parameters(stock, ("self", "x"), "apply_muse_glimmer_patches")
-
-    @functools.wraps(stock)
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and x.dtype != torch.float64:
-            return centered_rms_norm(x, self.weight, self.eps, offset=1.0)
-        return stock(self, x)
-
-    setattr(forward, _PATCHED_ATTR, True)
-    patch_layer_forward(cls, forward)
+    verify_upstream_parameters(stock, expected_params, "apply_muse_glimmer_patches")
+    wrapper = functools.wraps(stock)(make_wrapper(stock))
+    setattr(wrapper, _PATCHED_ATTR, True)
+    patch_layer_forward(cls, wrapper)
     return True
+
+
+def _install_centered_rms_norm() -> bool:
+    return _patch_forward(
+        modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm,
+        ("self", "x"),
+        lambda stock: (
+            lambda self, x: (
+                centered_rms_norm(x, self.weight, self.eps, offset=1.0)
+                if x.is_cuda and x.dtype != torch.float64
+                else stock(self, x)
+            )
+        ),
+    )
 
 
 def _install_rms_norm() -> bool:
-    cls = modeling_muse_glimmer.MuseGlimmerRMSNorm
-    stock = cls.forward
-    if getattr(stock, _PATCHED_ATTR, False):
-        return False
-    verify_upstream_parameters(stock, ("self", "hidden_states"), "apply_muse_glimmer_patches")
+    def wrap(stock):
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            if hidden_states.is_cuda and hidden_states.dtype != torch.float64:
+                w = self.weight if getattr(self, "with_scale", True) else None
+                shape = (hidden_states.shape[-1],)
+                if w is not None and w.dtype != hidden_states.dtype:
+                    return F.rms_norm(hidden_states.float(), shape, w.float(), self.eps).type_as(hidden_states)
+                return F.rms_norm(hidden_states, shape, w, self.eps)
+            return stock(self, hidden_states)
 
-    @functools.wraps(stock)
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if hidden_states.is_cuda and hidden_states.dtype != torch.float64:
-            weight = self.weight if getattr(self, "with_scale", True) else None
-            shape = (hidden_states.shape[-1],)
-            if weight is not None and weight.dtype != hidden_states.dtype:
-                return F.rms_norm(hidden_states.float(), shape, weight.float(), self.eps).type_as(hidden_states)
-            return F.rms_norm(hidden_states, shape, weight, self.eps)
-        return stock(self, hidden_states)
+        return forward
 
-    setattr(forward, _PATCHED_ATTR, True)
-    patch_layer_forward(cls, forward)
-    return True
+    return _patch_forward(modeling_muse_glimmer.MuseGlimmerRMSNorm, ("self", "hidden_states"), wrap)
 
 
 def _install_glu_mlp() -> bool:
-    cls = modeling_muse_glimmer.MuseGlimmerTextMLP
-    stock = cls.forward
-    if getattr(stock, _PATCHED_ATTR, False):
-        return False
-    verify_upstream_parameters(stock, ("self", "x"), "apply_muse_glimmer_patches")
+    def wrap(stock):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.is_cuda and x.dtype != torch.float64:
+                glu_mul = getattr(self, _GLU_MUL_CACHE_ATTR, _UNRESOLVED)
+                if glu_mul is _UNRESOLVED:
+                    glu_mul = resolve_fused_glu_mul(getattr(self, "act_fn", None))
+                    setattr(self, _GLU_MUL_CACHE_ATTR, glu_mul)
+                if glu_mul is not None:
+                    if can_pack_gate_up(self.gate_proj, self.up_proj, glu_mul):
+                        return self.down_proj(
+                            glu_mul.packed(packed_gate_up_linear(x, self.gate_proj.weight, self.up_proj.weight))
+                        )
+                    return self.down_proj(glu_mul(self.gate_proj(x), self.up_proj(x)))
+            return stock(self, x)
 
-    @functools.wraps(stock)
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and x.dtype != torch.float64:
-            glu_mul = getattr(self, _GLU_MUL_CACHE_ATTR, _UNRESOLVED)
-            if glu_mul is _UNRESOLVED:
-                glu_mul = resolve_fused_glu_mul(getattr(self, "act_fn", None))
-                setattr(self, _GLU_MUL_CACHE_ATTR, glu_mul)
-            if glu_mul is not None:
-                if can_pack_gate_up(self.gate_proj, self.up_proj, glu_mul):
-                    gate_up = packed_gate_up_linear(x, self.gate_proj.weight, self.up_proj.weight)
-                    return self.down_proj(glu_mul.packed(gate_up))
-                return self.down_proj(glu_mul(self.gate_proj(x), self.up_proj(x)))
-        return stock(self, x)
+        return forward
 
-    setattr(forward, _PATCHED_ATTR, True)
-    patch_layer_forward(cls, forward)
-    return True
+    return _patch_forward(modeling_muse_glimmer.MuseGlimmerTextMLP, ("self", "x"), wrap)
 
 
 def _install_rope() -> bool:
@@ -359,13 +323,7 @@ def _install_rope() -> bool:
         return False
 
     @functools.wraps(stock)
-    def fused_apply_rotary_pos_emb(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        unsqueeze_dim: int = 1,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def fused_apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim: int = 1):
         if q.is_cuda and q.dtype != torch.float64 and unsqueeze_dim == 1:
             return liger_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
         return stock(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
@@ -376,17 +334,17 @@ def _install_rope() -> bool:
 
 
 def apply_muse_glimmer_patches() -> None:
-    """Install fused CUDA kernels on Muse Glimmer's norm, MLP, and rotary modules. Idempotent."""
     if not env_flag("HALO_MUSE_GLIMMER_KERNELS", True):
         return
-    installed: list[str] = []
-    if _install_centered_rms_norm():
-        installed.append("MuseGlimmerTextCenteredRMSNorm")
-    if _install_rms_norm():
-        installed.append("MuseGlimmerRMSNorm")
-    if _install_glu_mlp():
-        installed.append("MuseGlimmerTextMLP")
-    if _install_rope():
-        installed.append("apply_rotary_pos_emb")
+    installed = [
+        name
+        for name, ok in (
+            ("MuseGlimmerTextCenteredRMSNorm", _install_centered_rms_norm()),
+            ("MuseGlimmerRMSNorm", _install_rms_norm()),
+            ("MuseGlimmerTextMLP", _install_glu_mlp()),
+            ("apply_rotary_pos_emb", _install_rope()),
+        )
+        if ok
+    ]
     if installed and is_global_main_process():
         logger.info(f"Patched Muse Glimmer onto fused CUDA kernels: {', '.join(installed)}")

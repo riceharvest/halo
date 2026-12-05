@@ -41,16 +41,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
-from halo.models.gradient_checkpointing_plan import (
-    apply_recompute_ledger,
-    auto_ledger_budget_bytes,
-    auto_ledger_layer_cap,
-    plan_ledger,
-    plan_passes,
-    recompute_ledger_budget_bytes,
-    recompute_ledger_mode,
-    visit_price,
-)
+from halo.models.gradient_checkpointing_plan import apply_recompute_ledger, recompute_ledger_mode
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -555,94 +546,17 @@ class DistributedTrainerMixin(
                 logger.info(f"  Re-attached EP router DP-sync hook to {attached} trainable modules_to_save params")
 
     def _install_recompute_ledger(self) -> None:
-        """Replace the whole-visit recompute of every checkpointed decoder layer with a per-segment ledger."""
-        mode = recompute_ledger_mode()
-        if mode == "off":
-            return
-        forced = mode == "on"
         max_length = getattr(self.args, "max_length", None)
         batch_size = max(1, int(getattr(self.args, "per_device_train_batch_size", 1) or 1))
         tokens = int(max_length) * batch_size if max_length else 0
-        if not max_length:
-            if not forced:
-                logger.info(f"  Recompute ledger stays off: max_length={max_length!r} (batch_size={batch_size})")
-                return
-            raise ValueError(
-                f"HALO_RECOMPUTE_LEDGER prices a visit at the micro-step's token count, and max_length reached the "
-                f"trainer as {max_length!r}. Set max_length."
-            )
-        layer_passes = plan_passes(self.model)
-        passes = sum(layer_passes) or 1
-        total = recompute_ledger_budget_bytes()
-        max_layers: int | None = None
-        if total is None:
-            device_bytes = (
-                torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-                if torch.cuda.is_available()
-                else 0
-            )
-            free_bytes = device_bytes
-            if not forced and torch.cuda.is_available():
-                # An auto ledger may only hold what the device has left after the weights, the adapters and the
-                # optimizer are resident: a share of the card's total would size the retained set past the run.
-                free_bytes, _total_bytes = torch.cuda.mem_get_info(torch.cuda.current_device())
-                device_bytes = min(device_bytes, free_bytes)
-            try:
-                price = visit_price(self.model)
-            except ValueError as exc:
-                if forced:
-                    raise
-                logger.info(f"  Recompute ledger stays off: {exc}")
-                return
-            total = auto_ledger_budget_bytes(
-                price,
-                tokens=tokens,
-                passes=passes,
-                total_device_bytes=device_bytes,
-            )
-            if not forced and torch.cuda.is_available():
-                candidate_plan = plan_ledger(price, tokens=tokens, budget_bytes=total // passes)
-                max_layers = auto_ledger_layer_cap(
-                    candidate_plan,
-                    layer_passes=layer_passes,
-                    free_device_bytes=free_bytes,
-                )
-                if max_layers == 0:
-                    logger.info(
-                        f"  Recompute ledger stays off: {tokens} micro-step tokens leave no safe activation headroom "
-                        f"in {free_bytes / 1024**3:.1f} GiB free"
-                    )
-                    return
-        install = apply_recompute_ledger(
-            self.model, tokens=tokens, budget_bytes=total // passes, max_layers=max_layers
-        )
-        if not install.layers:
-            if not forced:
-                logger.info(
-                    "  Recompute ledger stays off: no checkpointed decoder layer to ledger, so every layer keeps the "
-                    "whole-visit frame it had"
-                )
-                return
-            # A run with nothing to un-checkpoint is a run whose ledger would change nothing, and a flag that reads as
-            # set while nothing moved is the one outcome a ledger must not produce.
-            raise RuntimeError(
-                f"HALO_RECOMPUTE_LEDGER found no checkpointed decoder layer to ledger: gradient_checkpointing "
-                f"reached the wrap as {self.args.gradient_checkpointing!r}, so there is no recompute to replace. Turn "
-                f"gradient_checkpointing on, or leave HALO_RECOMPUTE_LEDGER unset."
-            )
-        if not is_global_main_process():
+        if not tokens:
+            if recompute_ledger_mode() == "on":
+                raise ValueError(f"HALO_RECOMPUTE_LEDGER requires max_length, got {max_length!r}")
             return
-        plan = install.plan
-        source = "HALO_RECOMPUTE_LEDGER_GB" if recompute_ledger_budget_bytes() else "smart auto-budget"
-        logger.info(
-            f"  Recompute ledger: {install.frames} segment frame(s) over {install.layers} layer(s) and {passes} layer "
-            f"call(s), {plan.retained_bytes} bytes of retained activations a visit at {tokens} tokens "
-            f"({source} divided by the layer calls)"
-        )
-        if not plan.retained:
-            logger.warning(
-                f"  The ledger budget of {total // passes} bytes a visit holds no segment at {tokens} tokens, so every "
-                f"segment recomputes and the run keeps the whole-visit behaviour. Raise {source} or its value."
+        install = apply_recompute_ledger(self.model, tokens=tokens, auto_cap=True)
+        if recompute_ledger_mode() == "on" and not install.layers:
+            raise RuntimeError(
+                f"HALO_RECOMPUTE_LEDGER found no checkpointed layer (gradient_checkpointing={self.args.gradient_checkpointing!r})"
             )
 
     def _configure_wrapped_model(self) -> None:

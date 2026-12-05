@@ -64,13 +64,10 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Single-kernel unweighted RMSNorm in place of upstream's unfused ``.float().square().mean().rsqrt()``."""
     return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states via :func:`fused_block_attn_residual_pair` without
-    ``torch.cat`` or materialising an fp32 ``[B, S, K, H]`` tensor."""
     queries = self.query.view(-1, block_states.shape[-1])
     return fused_block_attn_residual_pair(
         block_states, partial_block_states, queries, getattr(self.norm, "eps", 1.0e-6)
@@ -78,7 +75,6 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message`` with fused dual-RMSNorm+cat and fused tanh-mix."""
     eps = getattr(self.norm, "eps", 1.0e-6)
     gate_hidden_states = fused_dual_rms_norm_cat(hidden_states, message, eps, self.down_proj.weight.dtype)
     gate_hidden_states = self.down_proj(gate_hidden_states)
@@ -88,22 +84,14 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 
 def _message_read(module: nn.Module, stacked_states: torch.Tensor, loop_layer_idx: int) -> torch.Tensor:
-    """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's stacked block states via :func:`fused_block_attn_residual`."""
-    queries = module.query[loop_layer_idx]
-    return fused_block_attn_residual(stacked_states, queries, getattr(module.norm, "eps", 1.0e-6))
+    return fused_block_attn_residual(stacked_states, module.query[loop_layer_idx], getattr(module.norm, "eps", 1.0e-6))
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
-    """The previous pass's block states stacked at their own dtype, one tensor every read of a pass shares, in place of
-    a looped layer's four fp32 messages: the layer reads them inside its own call (:func:`_message_read`), so its
-    checkpoint frame saves the shared stack and recomputes the read, where it would save the messages and the backbone
-    graph would hold the read's normed fp32 stacks."""
     shared = getattr(partial_block_states, _MESSAGE_STACK_ATTR, None)
     if shared is None or shared[0] is not block_states:
         shared = (block_states, torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2))
         setattr(partial_block_states, _MESSAGE_STACK_ATTR, shared)
-    # A view per read sums each read's two gradients before the reads' sum, as each read's own stack did: bitwise.
     return shared[1].view_as(shared[1])
 
 
@@ -174,8 +162,6 @@ def _decoder_layer_forward(upstream):
 
 
 def _looped_decoder_layer_forward(upstream):
-    """:func:`_decoder_layer_forward` on a looped layer, which on a later pass reads its messages from the stacked block
-    states :func:`_message_attention_residual_forward` hands it, inside its call and so inside its checkpoint frame."""
     inner = _decoder_layer_forward(upstream)
 
     @functools.wraps(upstream)
@@ -183,11 +169,7 @@ def _looped_decoder_layer_forward(upstream):
         if messages is not None:
             read = getattr(self, _MESSAGE_READ_ATTR, None)
             if read is None:
-                raise RuntimeError(
-                    f"{type(self).__name__} took messages from a backbone that did not point it at its message read: "
-                    "the patched looped layer reads its messages from the stacked block states message_input returns, "
-                    "and only Inkling2LoopTextModel's patched forward names the read and the layer's queries."
-                )
+                raise RuntimeError(f"{type(self).__name__} missing {_MESSAGE_READ_ATTR}")
             module, loop_layer_idx = read
             messages = _message_read(module, messages, loop_layer_idx)
         return inner(self, hidden_states, block_states, messages, *args, **kwargs)
@@ -196,9 +178,6 @@ def _looped_decoder_layer_forward(upstream):
 
 
 def _looped_text_model_forward(upstream):
-    """Upstream's forward, after pointing each looped layer at the backbone's message read and its own queries' index,
-    which the layer runs on the stack the read hands it. Set on every forward, so a copied model reads its own."""
-
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
         start, end = self.config.loop_layer_index_start, self.config.loop_layer_index_end

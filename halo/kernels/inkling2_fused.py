@@ -44,45 +44,24 @@ def inkling2_fused_enabled() -> bool:
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _dual_rms_norm_cat_fwd_kernel(
-    h_ptr,
-    m_ptr,
-    out_ptr,
-    rstd_h_ptr,
-    rstd_m_ptr,
-    n_rows,
-    H: tl.constexpr,
-    eps,
-    BLOCK_H: tl.constexpr,
+    h_ptr, m_ptr, out_ptr, rstd_h_ptr, rstd_m_ptr, n_rows, H: tl.constexpr, eps, BLOCK_H: tl.constexpr
 ):
-    row = tl.program_id(0).to(tl.int64)
-    side = tl.program_id(1)
+    row, side = tl.program_id(0).to(tl.int64), tl.program_id(1)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     src_ptr = h_ptr if side == 0 else m_ptr
     rstd_ptr = rstd_h_ptr if side == 0 else rstd_m_ptr
     x = tl.load(src_ptr + row * H + cols, mask=mask, other=0.0).to(tl.float32)
-    var = tl.sum(x * x, axis=0) / H
-    rstd = tl.rsqrt(var + eps)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
     tl.store(rstd_ptr + row, rstd)
-    out_off = row * (2 * H) + side * H + cols
-    tl.store(out_ptr + out_off, (x * rstd).to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_ptr + row * (2 * H) + side * H + cols, (x * rstd).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _dual_rms_norm_cat_bwd_kernel(
-    h_ptr,
-    m_ptr,
-    rstd_h_ptr,
-    rstd_m_ptr,
-    dout_ptr,
-    dh_ptr,
-    dm_ptr,
-    n_rows,
-    H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
+    h_ptr, m_ptr, rstd_h_ptr, rstd_m_ptr, dout_ptr, dh_ptr, dm_ptr, n_rows, H: tl.constexpr, BLOCK_H: tl.constexpr
 ):
-    row = tl.program_id(0).to(tl.int64)
-    side = tl.program_id(1)
+    row, side = tl.program_id(0).to(tl.int64), tl.program_id(1)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     src_ptr = h_ptr if side == 0 else m_ptr
@@ -92,8 +71,7 @@ def _dual_rms_norm_cat_bwd_kernel(
     rstd = tl.load(rstd_ptr + row)
     g = tl.load(dout_ptr + row * (2 * H) + side * H + cols, mask=mask, other=0.0).to(tl.float32)
     x_hat = x * rstd
-    dot = tl.sum(g * x_hat, axis=0) / H
-    dx = rstd * (g - x_hat * dot)
+    dx = rstd * (g - x_hat * (tl.sum(g * x_hat, axis=0) / H))
     tl.store(dst_ptr + row * H + cols, dx.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
@@ -102,8 +80,7 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
     def forward(ctx, hidden_states: torch.Tensor, message: torch.Tensor, eps: float, out_dtype: torch.dtype):
         shape = hidden_states.shape
         H = shape[-1]
-        h_2d = hidden_states.contiguous().view(-1, H)
-        m_2d = message.contiguous().view(-1, H)
+        h_2d, m_2d = hidden_states.contiguous().view(-1, H), message.contiguous().view(-1, H)
         n_rows = h_2d.shape[0]
         out = torch.empty((n_rows, 2 * H), device=h_2d.device, dtype=out_dtype)
         rstd_h = torch.empty((n_rows,), device=h_2d.device, dtype=torch.float32)
@@ -114,19 +91,15 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
                 h_2d, m_2d, out, rstd_h, rstd_m, n_rows, H=H, eps=eps, BLOCK_H=block_h
             )
         ctx.save_for_backward(h_2d, m_2d, rstd_h, rstd_m)
-        ctx.shape = shape
-        ctx.H = H
-        ctx.block_h = block_h
+        ctx.shape, ctx.H, ctx.block_h = shape, H, block_h
         return out.view(*shape[:-1], 2 * H)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         h_2d, m_2d, rstd_h, rstd_m = ctx.saved_tensors
-        n_rows = h_2d.shape[0]
-        H = ctx.H
+        n_rows, H = h_2d.shape[0], ctx.H
         dout_2d = grad_out.contiguous().view(n_rows, 2 * H)
-        dh = torch.empty_like(h_2d)
-        dm = torch.empty_like(m_2d)
+        dh, dm = torch.empty_like(h_2d), torch.empty_like(m_2d)
         if n_rows > 0:
             _dual_rms_norm_cat_bwd_kernel[(n_rows, 2)](
                 h_2d, m_2d, rstd_h, rstd_m, dout_2d, dh, dm, n_rows, H=H, BLOCK_H=ctx.block_h
@@ -137,7 +110,6 @@ class _FusedDualRMSNormCat(torch.autograd.Function):
 def fused_dual_rms_norm_cat(
     hidden_states: torch.Tensor, message: torch.Tensor, eps: float, out_dtype: torch.dtype
 ) -> torch.Tensor:
-    """``torch.cat([rms_norm(hidden_states.float()), rms_norm(message.float())], dim=-1).to(out_dtype)``."""
     H = hidden_states.shape[-1]
     if (
         inkling2_fused_enabled()
@@ -147,50 +119,25 @@ def fused_dual_rms_norm_cat(
         and H <= _MAX_FUSED_HIDDEN
     ):
         return _FusedDualRMSNormCat.apply(hidden_states, message, float(eps), out_dtype)
-    h_f, m_f = hidden_states.float(), message.float()
-    h_n = F.rms_norm(h_f, (H,), None, eps)
-    m_n = F.rms_norm(m_f, (H,), None, eps)
+    h_n = F.rms_norm(hidden_states.float(), (H,), None, eps)
+    m_n = F.rms_norm(message.float(), (H,), None, eps)
     return torch.cat([h_n, m_n], dim=-1).to(out_dtype)
 
 
-# ---------------------------------------------------------------------------
-# 2. Fused message-gate mix: (1 - tanh(f)) * h + tanh(m) * msg
-# ---------------------------------------------------------------------------
-
-
 @triton.jit(do_not_specialize=["n_elements"])
-def _message_gate_mix_fwd_kernel(
-    h_ptr,
-    msg_ptr,
-    f_ptr,
-    m_ptr,
-    out_ptr,
-    n_elements,
-    BLOCK: tl.constexpr,
-):
+def _message_gate_mix_fwd_kernel(h_ptr, msg_ptr, f_ptr, m_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     h = tl.load(h_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     msg = tl.load(msg_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     f = tanh(tl.load(f_ptr + offs, mask=mask, other=0.0).to(tl.float32))
     g = tanh(tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32))
-    out = (1.0 - f) * h + g * msg
-    tl.store(out_ptr + offs, out, mask=mask)
+    tl.store(out_ptr + offs, (1.0 - f) * h + g * msg, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _message_gate_mix_bwd_kernel(
-    h_ptr,
-    msg_ptr,
-    f_ptr,
-    m_ptr,
-    dout_ptr,
-    dh_ptr,
-    dmsg_ptr,
-    df_ptr,
-    dm_ptr,
-    n_elements,
-    BLOCK: tl.constexpr,
+    h_ptr, msg_ptr, f_ptr, m_ptr, dout_ptr, dh_ptr, dmsg_ptr, df_ptr, dm_ptr, n_elements, BLOCK: tl.constexpr
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
@@ -199,73 +146,54 @@ def _message_gate_mix_bwd_kernel(
     f = tanh(tl.load(f_ptr + offs, mask=mask, other=0.0).to(tl.float32))
     g = tanh(tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32))
     dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    dh = dout * (1.0 - f)
-    dmsg = dout * g
-    df = -dout * h * (1.0 - f * f)
-    dm = dout * msg * (1.0 - g * g)
-    tl.store(dh_ptr + offs, dh.to(dh_ptr.dtype.element_ty), mask=mask)
-    tl.store(dmsg_ptr + offs, dmsg.to(dmsg_ptr.dtype.element_ty), mask=mask)
-    tl.store(df_ptr + offs, df.to(df_ptr.dtype.element_ty), mask=mask)
-    tl.store(dm_ptr + offs, dm.to(dm_ptr.dtype.element_ty), mask=mask)
+    tl.store(dh_ptr + offs, (dout * (1.0 - f)).to(dh_ptr.dtype.element_ty), mask=mask)
+    tl.store(dmsg_ptr + offs, (dout * g).to(dmsg_ptr.dtype.element_ty), mask=mask)
+    tl.store(df_ptr + offs, (-dout * h * (1.0 - f * f)).to(df_ptr.dtype.element_ty), mask=mask)
+    tl.store(dm_ptr + offs, (dout * msg * (1.0 - g * g)).to(dm_ptr.dtype.element_ty), mask=mask)
 
 
 class _FusedMessageGateMix(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        message: torch.Tensor,
-        forget_logits: torch.Tensor,
-        message_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        h = hidden_states.contiguous()
-        msg = message.contiguous()
-        f = forget_logits.contiguous()
-        m = message_logits.contiguous()
+    def forward(ctx, hidden_states, message, forget_logits, message_logits) -> torch.Tensor:
+        h, msg, f, m = (
+            hidden_states.contiguous(),
+            message.contiguous(),
+            forget_logits.contiguous(),
+            message_logits.contiguous(),
+        )
         n_elements = h.numel()
         out = torch.empty(h.shape, device=h.device, dtype=torch.float32)
         if n_elements > 0:
-            grid = (triton.cdiv(n_elements, _MIX_BLOCK),)
-            _message_gate_mix_fwd_kernel[grid](h, msg, f, m, out, n_elements, BLOCK=_MIX_BLOCK)
+            _message_gate_mix_fwd_kernel[(triton.cdiv(n_elements, _MIX_BLOCK),)](
+                h, msg, f, m, out, n_elements, BLOCK=_MIX_BLOCK
+            )
         ctx.save_for_backward(h, msg, f, m)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         h, msg, f, m = ctx.saved_tensors
-        dout = grad_out.contiguous()
-        n_elements = h.numel()
-        dh = torch.empty_like(h)
-        dmsg = torch.empty_like(msg)
-        df = torch.empty_like(f)
-        dm = torch.empty_like(m)
+        dout, n_elements = grad_out.contiguous(), h.numel()
+        dh, dmsg, df, dm = torch.empty_like(h), torch.empty_like(msg), torch.empty_like(f), torch.empty_like(m)
         if n_elements > 0:
-            grid = (triton.cdiv(n_elements, _MIX_BLOCK),)
-            _message_gate_mix_bwd_kernel[grid](h, msg, f, m, dout, dh, dmsg, df, dm, n_elements, BLOCK=_MIX_BLOCK)
+            _message_gate_mix_bwd_kernel[(triton.cdiv(n_elements, _MIX_BLOCK),)](
+                h, msg, f, m, dout, dh, dmsg, df, dm, n_elements, BLOCK=_MIX_BLOCK
+            )
         return dh, dmsg, df, dm
 
 
 def fused_message_gate_mix(
-    hidden_states: torch.Tensor,
-    message: torch.Tensor,
-    forget_logits: torch.Tensor,
-    message_logits: torch.Tensor,
+    hidden_states: torch.Tensor, message: torch.Tensor, forget_logits: torch.Tensor, message_logits: torch.Tensor
 ) -> torch.Tensor:
-    """``(1 - tanh(forget_logits.float())) * hidden_states.float() + tanh(message_logits.float()) * message.float()``."""
     if (
         inkling2_fused_enabled()
         and hidden_states.is_cuda
         and hidden_states.shape == message.shape == forget_logits.shape == message_logits.shape
     ):
         return _FusedMessageGateMix.apply(hidden_states, message, forget_logits, message_logits)
-    forget_gate = torch.tanh(forget_logits.float())
-    message_gate = torch.tanh(message_logits.float())
-    return (1 - forget_gate) * hidden_states.float() + message_gate * message.float()
-
-
-# ---------------------------------------------------------------------------
-# 3. Fused block/message attention residual (unweighted RMSNorm + block attn)
-# ---------------------------------------------------------------------------
+    return (1 - torch.tanh(forget_logits.float())) * hidden_states.float() + torch.tanh(
+        message_logits.float()
+    ) * message.float()
 
 
 @triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
@@ -284,81 +212,44 @@ def _bar_fwd_scores_kernel(
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    n = tl.program_id(0).to(tl.int64)
-    k = tl.program_id(1).to(tl.int64)
+    n, k = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < H
-    nk = n * K + k
-    if k == K_prev:
-        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
-    else:
-        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
+    mask, nk = cols < H, n * K + k
+    ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
+    x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
     tl.store(rstd_ptr + nk, rstd)
     x_hat = x * rstd
     for q in range(0, Q):
         qv = tl.load(q_ptr + q * H + cols, mask=mask, other=0.0).to(tl.float32)
-        score = tl.sum(x_hat * qv, axis=0) * scale
-        tl.store(scores_ptr + nk * Q + q, score)
+        tl.store(scores_ptr + nk * Q + q, tl.sum(x_hat * qv, axis=0) * scale)
 
 
 @triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
 def _bar_fwd_out_kernel(
-    b_ptr,
-    p_ptr,
-    rstd_ptr,
-    w_ptr,
-    out_ptr,
-    n_tokens,
-    K,
-    K_prev,
-    Q,
-    H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
+    b_ptr, p_ptr, rstd_ptr, w_ptr, out_ptr, n_tokens, K, K_prev, Q, H: tl.constexpr, BLOCK_H: tl.constexpr
 ):
-    n = tl.program_id(0).to(tl.int64)
-    q = tl.program_id(1).to(tl.int64)
-    h0 = tl.program_id(2).to(tl.int64) * BLOCK_H
-    cols = h0 + tl.arange(0, BLOCK_H)
+    n, q = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    cols = tl.program_id(2).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = cols < H
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in range(0, K):
         nk = n * K + k
-        w = tl.load(w_ptr + nk * Q + q)
-        rstd = tl.load(rstd_ptr + nk)
-        if k == K_prev:
-            x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
-        else:
-            x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
-        acc += (w * rstd) * x
+        ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
+        x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+        acc += (tl.load(w_ptr + nk * Q + q) * tl.load(rstd_ptr + nk)) * x
     tl.store(out_ptr + (n * Q + q) * H + cols, acc, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_tokens", "K", "K_prev", "Q"])
 def _bar_bwd_dw_kernel(
-    b_ptr,
-    p_ptr,
-    rstd_ptr,
-    dout_ptr,
-    dw_ptr,
-    n_tokens,
-    K,
-    K_prev,
-    Q,
-    H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
+    b_ptr, p_ptr, rstd_ptr, dout_ptr, dw_ptr, n_tokens, K, K_prev, Q, H: tl.constexpr, BLOCK_H: tl.constexpr
 ):
-    n = tl.program_id(0).to(tl.int64)
-    k = tl.program_id(1).to(tl.int64)
+    n, k = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < H
-    nk = n * K + k
-    if k == K_prev:
-        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
-    else:
-        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
-    rstd = tl.load(rstd_ptr + nk)
-    x_hat = x * rstd
+    mask, nk = cols < H, n * K + k
+    ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
+    x_hat = tl.load(ptr, mask=mask, other=0.0).to(tl.float32) * tl.load(rstd_ptr + nk)
     for q in range(0, Q):
         g = tl.load(dout_ptr + (n * Q + q) * H + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(dw_ptr + nk * Q + q, tl.sum(g * x_hat, axis=0))
@@ -382,89 +273,53 @@ def _bar_bwd_dx_kernel(
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    n = tl.program_id(0).to(tl.int64)
-    k = tl.program_id(1).to(tl.int64)
+    n, k = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < H
-    nk = n * K + k
-    if k == K_prev:
-        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
-    else:
-        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
+    mask, nk = cols < H, n * K + k
+    ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
     rstd = tl.load(rstd_ptr + nk)
-    x_hat = x * rstd
+    x_hat = tl.load(ptr, mask=mask, other=0.0).to(tl.float32) * rstd
     g_xhat = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for q in range(0, Q):
-        w = tl.load(w_ptr + nk * Q + q)
-        ds = tl.load(ds_ptr + nk * Q + q)
         g = tl.load(dout_ptr + (n * Q + q) * H + cols, mask=mask, other=0.0).to(tl.float32)
         qv = tl.load(q_ptr + q * H + cols, mask=mask, other=0.0).to(tl.float32)
-        g_xhat += w * g + ds * qv
-    dot = tl.sum(g_xhat * x_hat, axis=0) / H
-    dx = rstd * (g_xhat - x_hat * dot)
-    if k == K_prev:
-        tl.store(dp_ptr + n * H + cols, dx.to(dp_ptr.dtype.element_ty), mask=mask)
-    else:
-        tl.store(db_ptr + (n * K_prev + k) * H + cols, dx.to(db_ptr.dtype.element_ty), mask=mask)
+        g_xhat += tl.load(w_ptr + nk * Q + q) * g + tl.load(ds_ptr + nk * Q + q) * qv
+    dx = rstd * (g_xhat - x_hat * (tl.sum(g_xhat * x_hat, axis=0) / H))
+    dst = dp_ptr + n * H + cols if k == K_prev else db_ptr + (n * K_prev + k) * H + cols
+    tl.store(dst, dx.to(dst.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "K", "K_prev", "Q", "n_splits"])
 def _bar_bwd_dq_partial_kernel(
-    b_ptr,
-    p_ptr,
-    rstd_ptr,
-    ds_ptr,
-    partial_ptr,
-    n_rows,
-    K,
-    K_prev,
-    Q,
-    n_splits,
-    H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
+    b_ptr, p_ptr, rstd_ptr, ds_ptr, partial_ptr, n_rows, K, K_prev, Q, n_splits, H: tl.constexpr, BLOCK_H: tl.constexpr
 ):
-    split = tl.program_id(0).to(tl.int64)
-    q = tl.program_id(1).to(tl.int64)
-    h0 = tl.program_id(2).to(tl.int64) * BLOCK_H
-    cols = h0 + tl.arange(0, BLOCK_H)
+    split, q = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    cols = tl.program_id(2).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = cols < H
     chunk = tl.cdiv(n_rows, n_splits)
-    start = split * chunk
-    end = tl.minimum(start + chunk, n_rows)
+    start, end = split * chunk, tl.minimum((split + 1) * chunk, n_rows)
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for nk in range(start, end):
         n = nk // K
         k = nk - n * K
-        ds = tl.load(ds_ptr + nk * Q + q)
-        rstd = tl.load(rstd_ptr + nk)
-        if k == K_prev:
-            x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
-        else:
-            x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
-        acc += (ds * rstd) * x
+        ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
+        x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+        acc += (tl.load(ds_ptr + nk * Q + q) * tl.load(rstd_ptr + nk)) * x
     tl.store(partial_ptr + (split * Q + q) * H + cols, acc, mask=mask)
 
 
 class _FusedBlockAttnResidual(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        block_states: torch.Tensor,
-        partial_block_states: torch.Tensor | None,
-        queries: torch.Tensor,
-        eps: float,
-    ) -> torch.Tensor:
+    def forward(ctx, block_states, partial_block_states, queries, eps: float) -> torch.Tensor:
         has_partial = partial_block_states is not None
         lead_shape = block_states.shape[:-2]
         K_prev, H = block_states.shape[-2], block_states.shape[-1]
-        K = K_prev + 1 if has_partial else K_prev
-        Q = queries.shape[0]
+        K, Q = K_prev + int(has_partial), queries.shape[0]
         b_3d = block_states.contiguous().view(-1, K_prev, H)
         N = b_3d.shape[0]
         p_2d = partial_block_states.contiguous().view(N, H) if has_partial else b_3d.view(-1, H)
         q_2d = queries.contiguous().view(Q, H)
-        scale = 1.0 / math.sqrt(H)
-        block_h = triton.next_power_of_2(H)
+        scale, block_h = 1.0 / math.sqrt(H), triton.next_power_of_2(H)
 
         rstd = torch.empty((N, K), device=b_3d.device, dtype=torch.float32)
         scores = torch.empty((N, K, Q), device=b_3d.device, dtype=torch.float32)
@@ -478,17 +333,9 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             _bar_fwd_out_kernel[(N, Q, triton.cdiv(H, _BAR_H_BLOCK))](
                 b_3d, p_2d, rstd, weights, out, N, K, K_prev, Q, H=H, BLOCK_H=_BAR_H_BLOCK
             )
-        if has_partial:
-            ctx.save_for_backward(b_3d, p_2d, q_2d, rstd, weights)
-        else:
-            ctx.save_for_backward(b_3d, q_2d, rstd, weights)
-        ctx.lead_shape = lead_shape
-        ctx.K = K
-        ctx.K_prev = K_prev
-        ctx.has_partial = has_partial
-        ctx.scale = scale
-        ctx.block_h = block_h
-        ctx.orig_q_dtype = queries.dtype
+        ctx.save_for_backward(*(b_3d, p_2d, q_2d, rstd, weights) if has_partial else (b_3d, q_2d, rstd, weights))
+        ctx.lead_shape, ctx.K, ctx.K_prev, ctx.has_partial = lead_shape, K, K_prev, has_partial
+        ctx.scale, ctx.block_h, ctx.orig_q_dtype = scale, block_h, queries.dtype
         return out.view(*lead_shape, Q, H)
 
     @staticmethod
@@ -498,9 +345,7 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
         else:
             b_3d, q_2d, rstd, weights = ctx.saved_tensors
             p_2d = b_3d.view(-1, b_3d.shape[2])
-        N, H = b_3d.shape[0], b_3d.shape[2]
-        K, K_prev = ctx.K, ctx.K_prev
-        Q = q_2d.shape[0]
+        N, H, K, K_prev, Q = b_3d.shape[0], b_3d.shape[2], ctx.K, ctx.K_prev, q_2d.shape[0]
         dout_3d = grad_out.contiguous().view(N, Q, H)
 
         dw = torch.empty((N, K, Q), device=b_3d.device, dtype=torch.float32)
@@ -514,7 +359,22 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             dp = torch.empty((N, H), device=b_3d.device, dtype=p_2d.dtype) if ctx.has_partial else b_3d.view(-1, H)
             if N > 0 and K > 0:
                 _bar_bwd_dx_kernel[(N, K)](
-                    b_3d, p_2d, q_2d, rstd, weights, ds, dout_3d, db, dp, N, K, K_prev, Q, H=H, BLOCK_H=ctx.block_h, num_warps=8
+                    b_3d,
+                    p_2d,
+                    q_2d,
+                    rstd,
+                    weights,
+                    ds,
+                    dout_3d,
+                    db,
+                    dp,
+                    N,
+                    K,
+                    K_prev,
+                    Q,
+                    H=H,
+                    BLOCK_H=ctx.block_h,
+                    num_warps=8,
                 )
 
         dq = None
@@ -530,13 +390,21 @@ class _FusedBlockAttnResidual(torch.autograd.Function):
             else:
                 dq = torch.zeros_like(q_2d, dtype=ctx.orig_q_dtype)
 
-        db_out = db.view(*ctx.lead_shape, K_prev, H) if (ctx.needs_input_grad[0] and db is not None) else None
-        dp_out = dp.view(*ctx.lead_shape, H) if (ctx.has_partial and ctx.needs_input_grad[1] and dp is not None) else None
-        return db_out, dp_out, dq, None
+        return (
+            db.view(*ctx.lead_shape, K_prev, H) if (ctx.needs_input_grad[0] and db is not None) else None,
+            dp.view(*ctx.lead_shape, H) if (ctx.has_partial and ctx.needs_input_grad[1] and dp is not None) else None,
+            dq,
+            None,
+        )
+
+
+def _bar_fallback(stacked_states: torch.Tensor, queries: torch.Tensor, eps: float) -> torch.Tensor:
+    normed = F.rms_norm(stacked_states.float(), (stacked_states.shape[-1],), None, eps)
+    weights = (normed @ queries.float().T * (stacked_states.shape[-1] ** -0.5)).softmax(dim=-2)
+    return weights.transpose(-1, -2) @ normed
 
 
 def fused_block_attn_residual(stacked_states: torch.Tensor, queries: torch.Tensor, eps: float) -> torch.Tensor:
-    """Fused unweighted RMSNorm + block-axis attention residual. Returns fp32 ``[..., Q, H]``."""
     H = stacked_states.shape[-1]
     if (
         inkling2_fused_enabled()
@@ -547,19 +415,12 @@ def fused_block_attn_residual(stacked_states: torch.Tensor, queries: torch.Tenso
         and H <= _MAX_FUSED_HIDDEN
     ):
         return _FusedBlockAttnResidual.apply(stacked_states, None, queries, float(eps))
-    normed = F.rms_norm(stacked_states.float(), (H,), None, eps)
-    q = queries.float()
-    weights = (normed @ q.T * (H**-0.5)).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ normed
+    return _bar_fallback(stacked_states, queries, eps)
 
 
 def fused_block_attn_residual_pair(
-    block_states: torch.Tensor,
-    partial_block_states: torch.Tensor,
-    queries: torch.Tensor,
-    eps: float,
+    block_states: torch.Tensor, partial_block_states: torch.Tensor, queries: torch.Tensor, eps: float
 ) -> torch.Tensor:
-    """Zero-cat fused Attention Residuals over ``block_states [..., K-1, H]`` and ``partial_block_states [..., H]``."""
     H = block_states.shape[-1]
     if (
         inkling2_fused_enabled()
@@ -571,11 +432,7 @@ def fused_block_attn_residual_pair(
         and H <= _MAX_FUSED_HIDDEN
     ):
         return _FusedBlockAttnResidual.apply(block_states, partial_block_states, queries, float(eps))
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
-    normed = F.rms_norm(stacked_states.float(), (H,), None, eps)
-    q = queries.float()
-    weights = (normed @ q.T * (H**-0.5)).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ normed
+    return _bar_fallback(torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2), queries, eps)
 
 
 # ---------------------------------------------------------------------------
@@ -607,10 +464,11 @@ def _short_conv_t_splits(B: int, S: int) -> int:
 
 
 @triton.jit(do_not_specialize=["B", "S", "pos_stride_b"])
-def _dyn_short_conv_fwd_kernel(
+def _short_conv_fwd_kernel(
     x_ptr,
     ws_ptr,
     wd_ptr,
+    b_ptr,
     pos_ptr,
     out_ptr,
     B,
@@ -621,6 +479,8 @@ def _dyn_short_conv_fwd_kernel(
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     K: tl.constexpr,
+    IS_STATIC: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     HAS_POS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -641,47 +501,44 @@ def _dyn_short_conv_fwd_kernel(
     b_s = b * S
 
     x0 = tl.load(
-        x_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-        mask=t_mask[:, None] & d_mask[None, :],
-        other=0.0,
+        x_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :], mask=t_mask[:, None] & d_mask[None, :], other=0.0
     ).to(tl.float32)
     acc = x0
-
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + h_offs, mask=d_mask, other=0.0).to(tl.float32)[None, :]
     if HAS_POS:
         pos = tl.load(pos_ptr + b * pos_stride_b + t_offs, mask=t_mask, other=0)
 
     wd_base = (b_s + t_offs) * (NUM_HEADS * K) + head * K
-    for l in tl.static_range(K):
-        ws = tl.load(ws_ptr + l * H + h_offs, mask=d_mask, other=0.0).to(tl.float32)
-        wd = tl.load(wd_ptr + wd_base + l, mask=t_mask, other=0.0).to(tl.float32)
-        if l == 0:
-            if HAS_POS:
-                valid = t_mask & (pos >= 0)
-            else:
-                valid = t_mask
-            acc += tl.where(valid[:, None], (ws[None, :] + wd[:, None]) * x0, 0.0)
+    for lag in tl.static_range(K):
+        ws_off = h_offs * K + (K - 1 - lag) if IS_STATIC else lag * H + h_offs
+        ws = tl.load(ws_ptr + ws_off, mask=d_mask, other=0.0).to(tl.float32)[None, :]
+        if not IS_STATIC:
+            ws = ws + tl.load(wd_ptr + wd_base + lag, mask=t_mask, other=0.0).to(tl.float32)[:, None]
+        if lag == 0:
+            valid = t_mask & (pos >= 0) if HAS_POS else t_mask
+            acc += tl.where(valid[:, None], ws * x0, 0.0)
         else:
-            t_src = t_offs - l
+            t_src = t_offs - lag
             valid = t_mask & (t_src >= 0)
             if HAS_POS:
-                valid = valid & (pos >= l)
+                valid = valid & (pos >= lag)
             x_lag = tl.load(
                 x_ptr + (b_s + t_src)[:, None] * H + h_offs[None, :],
                 mask=valid[:, None] & d_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
-            acc += tl.where(valid[:, None], (ws[None, :] + wd[:, None]) * x_lag, 0.0)
+            acc += tl.where(valid[:, None], ws * x_lag, 0.0)
 
-    out = acc * scale
     tl.store(
         out_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-        out.to(out_ptr.dtype.element_ty),
+        (acc * scale).to(out_ptr.dtype.element_ty),
         mask=t_mask[:, None] & d_mask[None, :],
     )
 
 
 @triton.jit(do_not_specialize=["B", "S", "pos_stride_b"])
-def _dyn_short_conv_bwd_dx_kernel(
+def _short_conv_bwd_dx_kernel(
     dout_ptr,
     ws_ptr,
     wd_ptr,
@@ -695,6 +552,7 @@ def _dyn_short_conv_bwd_dx_kernel(
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     K: tl.constexpr,
+    IS_STATIC: tl.constexpr,
     HAS_POS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -724,20 +582,23 @@ def _dyn_short_conv_bwd_dx_kernel(
     )
     acc = g0
 
-    for l in tl.static_range(K):
-        ws = tl.load(ws_ptr + l * H + h_offs, mask=d_mask, other=0.0).to(tl.float32)
-        t_dst = t_offs + l
+    for lag in tl.static_range(K):
+        ws_off = h_offs * K + (K - 1 - lag) if IS_STATIC else lag * H + h_offs
+        ws = tl.load(ws_ptr + ws_off, mask=d_mask, other=0.0).to(tl.float32)[None, :]
+        t_dst = t_offs + lag
         valid = t_mask & (t_dst < S)
         if HAS_POS:
             pos_dst = tl.load(pos_ptr + b * pos_stride_b + t_dst, mask=valid, other=0)
-            valid = valid & (pos_dst >= l)
-        wd_dst = tl.load(
-            wd_ptr + (b_s + t_dst) * (NUM_HEADS * K) + head * K + l,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
-        if l == 0:
-            acc += tl.where(valid[:, None], (ws[None, :] + wd_dst[:, None]) * g0, 0.0)
+            valid = valid & (pos_dst >= lag)
+        if not IS_STATIC:
+            ws = (
+                ws
+                + tl.load(wd_ptr + (b_s + t_dst) * (NUM_HEADS * K) + head * K + lag, mask=valid, other=0.0).to(
+                    tl.float32
+                )[:, None]
+            )
+        if lag == 0:
+            acc += tl.where(valid[:, None], ws * g0, 0.0)
         else:
             g_dst = (
                 tl.load(
@@ -747,7 +608,7 @@ def _dyn_short_conv_bwd_dx_kernel(
                 ).to(tl.float32)
                 * scale
             )
-            acc += tl.where(valid[:, None], (ws[None, :] + wd_dst[:, None]) * g_dst, 0.0)
+            acc += tl.where(valid[:, None], ws * g_dst, 0.0)
 
     tl.store(
         dx_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
@@ -757,12 +618,13 @@ def _dyn_short_conv_bwd_dx_kernel(
 
 
 @triton.jit(do_not_specialize=["B", "S", "pos_stride_b", "n_t_splits"])
-def _dyn_short_conv_bwd_dw_kernel(
+def _short_conv_bwd_dw_kernel(
     x_ptr,
     dout_ptr,
     pos_ptr,
     dwd_ptr,
     partial_ws_ptr,
+    partial_b_ptr,
     B,
     S,
     pos_stride_b,
@@ -772,28 +634,34 @@ def _dyn_short_conv_bwd_dw_kernel(
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     K: tl.constexpr,
+    IS_STATIC: tl.constexpr,
     HAS_POS: tl.constexpr,
     STORE_DWD: tl.constexpr,
     STORE_DWS: tl.constexpr,
+    STORE_DB: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
+    n_d_blocks: tl.constexpr = tl.cdiv(HEAD_DIM, BLOCK_D)
     split_global = tl.program_id(0).to(tl.int64)
     b = split_global // n_t_splits
     t_split = split_global % n_t_splits
-    head = tl.program_id(1).to(tl.int64)
+    pid1 = tl.program_id(1).to(tl.int64)
+    d_block = pid1 % n_d_blocks
+    head = pid1 // n_d_blocks
     lag = tl.program_id(2).to(tl.int64)
 
     chunk = tl.cdiv(S, n_t_splits)
     t_start = t_split * chunk
     t_end = tl.minimum(t_start + chunk, S)
 
-    d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+    d_offs = d_block * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
     d_mask = d_offs < HEAD_DIM
     h_offs = head * HEAD_DIM + d_offs
     b_s = b * S
 
     acc_ws = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    acc_b = tl.zeros((BLOCK_D,), dtype=tl.float32)
     t0 = t_start
     while t0 < t_end:
         t_offs = t0 + tl.arange(0, BLOCK_T).to(tl.int64)
@@ -807,64 +675,62 @@ def _dyn_short_conv_bwd_dw_kernel(
         g = (
             tl.load(
                 dout_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-                mask=valid[:, None] & d_mask[None, :],
+                mask=t_mask[:, None] & d_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             * scale
         )
-        x_lag = tl.load(
-            x_ptr + (b_s + t_src)[:, None] * H + h_offs[None, :],
-            mask=valid[:, None] & d_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        prod = tl.where(valid[:, None] & d_mask[None, :], g * x_lag, 0.0)
-        if STORE_DWD:
-            dwd_val = tl.sum(prod, axis=1)
-            tl.store(
-                dwd_ptr + (b_s + t_offs) * (NUM_HEADS * K) + head * K + lag,
-                dwd_val.to(dwd_ptr.dtype.element_ty),
-                mask=t_mask,
-            )
-        if STORE_DWS:
-            acc_ws += tl.sum(prod, axis=0)
+        if STORE_DWD or STORE_DWS:
+            x_lag = tl.load(
+                x_ptr + (b_s + t_src)[:, None] * H + h_offs[None, :],
+                mask=valid[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            prod = tl.where(valid[:, None] & d_mask[None, :], g * x_lag, 0.0)
+            if STORE_DWD:
+                tl.store(
+                    dwd_ptr + (b_s + t_offs) * (NUM_HEADS * K) + head * K + lag,
+                    tl.sum(prod, axis=1).to(dwd_ptr.dtype.element_ty),
+                    mask=t_mask,
+                )
+            if STORE_DWS:
+                acc_ws += tl.sum(prod, axis=0)
+        if STORE_DB and lag == 0:
+            acc_b += tl.sum(tl.where(t_mask[:, None], g, 0.0), axis=0)
         t0 += BLOCK_T
 
     if STORE_DWS:
-        tl.store(partial_ws_ptr + (split_global * K + lag) * H + h_offs, acc_ws, mask=d_mask)
+        lag_slot = (K - 1 - lag) if IS_STATIC else lag
+        tl.store(partial_ws_ptr + (split_global * K + lag_slot) * H + h_offs, acc_ws, mask=d_mask)
+    if STORE_DB and lag == 0:
+        tl.store(partial_b_ptr + split_global * H + h_offs, acc_b, mask=d_mask)
 
 
-class _FusedDynamicShortConv(torch.autograd.Function):
+class _FusedShortConv(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        static_weight: torch.Tensor,
-        dynamic_weights: torch.Tensor,
-        position_ids: torch.Tensor | None,
-        scale: float,
-    ) -> torch.Tensor:
+    def forward(ctx, hidden_states, ws, wd, bias, position_ids, scale: float, is_static: bool) -> torch.Tensor:
         x = hidden_states.contiguous()
-        ws = static_weight.contiguous()
-        wd = dynamic_weights.contiguous()
+        ws_c = ws.contiguous()
+        wd_c = wd.contiguous() if wd is not None else None
+        b_c = bias.contiguous() if bias is not None else None
         B, S, H = x.shape
-        K = ws.shape[0]
-        num_heads = wd.shape[2]
+        K = ws_c.shape[1] if is_static else ws_c.shape[0]
+        num_heads = 1 if is_static else wd_c.shape[2]
         head_dim = H // num_heads
         pos, pos_stride_b = _normalize_position_ids(position_ids, B, S)
-        has_pos = pos is not None
+        has_pos, has_bias = pos is not None, b_c is not None
 
         out = torch.empty_like(x)
         if B > 0 and S > 0 and H > 0:
-            block_d = min(128, triton.next_power_of_2(head_dim))
-            block_t = 16
+            block_d = _SHORT_CONV_STATIC_BLOCK_H if is_static else min(128, triton.next_power_of_2(head_dim))
+            block_t = _SHORT_CONV_STATIC_BLOCK_T
             n_d_blocks = triton.cdiv(head_dim, block_d)
-            pos_arg = pos if has_pos else x
-            grid = (triton.cdiv(S, block_t), B * num_heads * n_d_blocks)
-            _dyn_short_conv_fwd_kernel[grid](
+            _short_conv_fwd_kernel[(triton.cdiv(S, block_t), B * num_heads * n_d_blocks)](
                 x,
-                ws,
-                wd,
-                pos_arg,
+                ws_c,
+                wd_c if wd_c is not None else x,
+                b_c if has_bias else x,
+                pos if has_pos else x,
                 out,
                 B,
                 S,
@@ -874,47 +740,46 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 NUM_HEADS=num_heads,
                 HEAD_DIM=head_dim,
                 K=K,
+                IS_STATIC=is_static,
+                HAS_BIAS=has_bias,
                 HAS_POS=has_pos,
                 BLOCK_T=block_t,
                 BLOCK_D=block_d,
             )
 
-        ctx.save_for_backward(x, ws, wd, pos)
-        ctx.pos_stride_b = pos_stride_b
-        ctx.scale = scale
-        ctx.num_heads = num_heads
-        ctx.head_dim = head_dim
-        ctx.K = K
+        ctx.save_for_backward(x, ws_c, wd_c, pos)
+        ctx.has_bias = has_bias
+        ctx.bias_dtype = b_c.dtype if has_bias else None
+        ctx.pos_stride_b, ctx.scale, ctx.is_static = pos_stride_b, scale, is_static
+        ctx.num_heads, ctx.head_dim, ctx.K = num_heads, head_dim, K
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        x, ws, wd, pos = ctx.saved_tensors
+        x, ws_c, wd_c, pos = ctx.saved_tensors
         dout = grad_out.contiguous()
         B, S, H = x.shape
-        K = ctx.K
-        num_heads = ctx.num_heads
-        head_dim = ctx.head_dim
+        K, num_heads, head_dim, is_static = ctx.K, ctx.num_heads, ctx.head_dim, ctx.is_static
         has_pos = pos is not None
         pos_arg = pos if has_pos else x
         scale = ctx.scale
 
-        needs_x = ctx.needs_input_grad[0]
-        needs_ws = ctx.needs_input_grad[1]
-        needs_wd = ctx.needs_input_grad[2]
+        needs_x, needs_ws = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        needs_wd = (not is_static) and ctx.needs_input_grad[2]
+        needs_b = ctx.has_bias and ctx.needs_input_grad[3]
 
-        dx = None
+        dx = dws = dwd = db = None
+        block_d = _SHORT_CONV_STATIC_BLOCK_H if is_static else min(128, triton.next_power_of_2(head_dim))
+        block_t = _SHORT_CONV_STATIC_BLOCK_T
+        n_d_blocks = triton.cdiv(head_dim, block_d)
+
         if needs_x:
             dx = torch.empty_like(x)
             if B > 0 and S > 0 and H > 0:
-                block_d = min(128, triton.next_power_of_2(head_dim))
-                block_t = 16
-                n_d_blocks = triton.cdiv(head_dim, block_d)
-                grid = (triton.cdiv(S, block_t), B * num_heads * n_d_blocks)
-                _dyn_short_conv_bwd_dx_kernel[grid](
+                _short_conv_bwd_dx_kernel[(triton.cdiv(S, block_t), B * num_heads * n_d_blocks)](
                     dout,
-                    ws,
-                    wd,
+                    ws_c,
+                    wd_c if wd_c is not None else x,
                     pos_arg,
                     dx,
                     B,
@@ -925,30 +790,28 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                     NUM_HEADS=num_heads,
                     HEAD_DIM=head_dim,
                     K=K,
+                    IS_STATIC=is_static,
                     HAS_POS=has_pos,
                     BLOCK_T=block_t,
                     BLOCK_D=block_d,
                 )
 
-        dws = None
-        dwd = None
-        if needs_ws or needs_wd:
+        if needs_ws or needs_wd or needs_b:
             if B > 0 and S > 0 and H > 0:
                 n_t_splits = _short_conv_t_splits(B, S)
                 n_total_splits = B * n_t_splits
-                block_d = triton.next_power_of_2(head_dim)
-                block_t = max(4, min(32, 2048 // block_d))
-                dwd_buf = torch.empty_like(wd) if needs_wd else x
+                dwd = torch.empty_like(wd_c) if needs_wd else x
                 partial_ws = (
                     torch.empty((n_total_splits, K, H), device=x.device, dtype=torch.float32) if needs_ws else x
                 )
-                grid = (n_total_splits, num_heads, K)
-                _dyn_short_conv_bwd_dw_kernel[grid](
+                partial_b = torch.empty((n_total_splits, H), device=x.device, dtype=torch.float32) if needs_b else x
+                _short_conv_bwd_dw_kernel[(n_total_splits, num_heads * n_d_blocks, K)](
                     x,
                     dout,
                     pos_arg,
-                    dwd_buf,
+                    dwd,
                     partial_ws,
+                    partial_b,
                     B,
                     S,
                     ctx.pos_stride_b,
@@ -958,23 +821,30 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                     NUM_HEADS=num_heads,
                     HEAD_DIM=head_dim,
                     K=K,
+                    IS_STATIC=is_static,
                     HAS_POS=has_pos,
                     STORE_DWD=needs_wd,
                     STORE_DWS=needs_ws,
+                    STORE_DB=needs_b,
                     BLOCK_T=block_t,
                     BLOCK_D=block_d,
                 )
-                if needs_wd:
-                    dwd = dwd_buf
                 if needs_ws:
-                    dws = partial_ws.sum(dim=0).to(ws.dtype)
+                    ws_sum = partial_ws.sum(dim=0)
+                    dws = (ws_sum.T.contiguous() if is_static else ws_sum).to(ws_c.dtype)
+                if needs_b:
+                    db = partial_b.sum(dim=0).to(ctx.bias_dtype)
+                if not needs_wd:
+                    dwd = None
             else:
-                if needs_wd:
-                    dwd = torch.zeros_like(wd)
                 if needs_ws:
-                    dws = torch.zeros_like(ws)
+                    dws = torch.zeros_like(ws_c)
+                if needs_wd:
+                    dwd = torch.zeros_like(wd_c)
+                if needs_b:
+                    db = torch.zeros((H,), device=x.device, dtype=ctx.bias_dtype)
 
-        return dx, dws, dwd, None, None
+        return dx, dws, dwd, db, None, None, None
 
 
 def fused_dynamic_short_conv(
@@ -985,13 +855,6 @@ def fused_dynamic_short_conv(
     conv_mask: torch.Tensor | None,
     scale: float,
 ) -> torch.Tensor:
-    """Causal dynamic short convolution + ``position_ids`` crossing-tap masking + residual + output scale.
-
-    ``hidden_states``: ``[B, S, H]``.
-    ``static_weight``: ``[K, H]`` where index ``l`` weights ``x[t - l]``.
-    ``dynamic_weights``: ``[B, S, num_heads, K]`` (or ``[B, S, num_heads, 1, K]``).
-    ``position_ids``: optional ``[1, S]``, ``[B, S]``, or ``[S]`` token positions; taps with ``pos < lag`` are zeroed.
-    """
     B, S, H = hidden_states.shape
     K = static_weight.shape[0]
     dw = dynamic_weights.squeeze(-2) if dynamic_weights.dim() == 5 else dynamic_weights
@@ -1009,372 +872,20 @@ def fused_dynamic_short_conv(
         and H % num_heads == 0
         and head_dim <= _SHORT_CONV_MAX_HEAD_DIM
     ):
-        return _FusedDynamicShortConv.apply(hidden_states, static_weight, dw, position_ids, float(scale))
+        return _FusedShortConv.apply(hidden_states, static_weight, dw, None, position_ids, float(scale), False)
 
     input_dtype = hidden_states.dtype
     dw_f = dw.float().view(B, S, num_heads, 1, K)
     weights = static_weight.float().T.view(num_heads, -1, K) + dw_f
     if position_ids is not None:
         pos = position_ids.view(-1, S)
-        reach = pos[:, :, None] >= torch.arange(K, device=pos.device)
-        weights = weights * reach[:, :, None, None, :]
+        weights = weights * (pos[:, :, None] >= torch.arange(K, device=pos.device))[:, :, None, None, :]
     weights = weights.flip(-1)
-
     residual = hidden_states.float()
     context = residual * conv_mask[:, :, None] if conv_mask is not None else residual
     context = F.pad(context.transpose(1, 2), (K - 1, 0))
     windows = context.unfold(-1, K, 1).transpose(1, 2).reshape(B, S, num_heads, -1, K)
-    out = (windows * weights).sum(-1).reshape(B, S, H)
-    return ((out + residual) * scale).to(input_dtype)
-
-
-# ---------------------------------------------------------------------------
-# 5. Fused static short convolution (causal + position_ids + residual + scale)
-# ---------------------------------------------------------------------------
-
-
-@triton.jit(do_not_specialize=["B", "S", "pos_stride_b"])
-def _static_short_conv_fwd_kernel(
-    x_ptr,
-    w_ptr,
-    b_ptr,
-    pos_ptr,
-    out_ptr,
-    B,
-    S,
-    pos_stride_b,
-    scale,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
-    HAS_POS: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-):
-    n_h_blocks: tl.constexpr = tl.cdiv(H, BLOCK_H)
-    t_block = tl.program_id(0).to(tl.int64)
-    pid1 = tl.program_id(1).to(tl.int64)
-    h_block = pid1 % n_h_blocks
-    b = pid1 // n_h_blocks
-
-    t_offs = t_block * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    t_mask = t_offs < S
-    h_offs = h_block * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
-    h_mask = h_offs < H
-    b_s = b * S
-
-    x0 = tl.load(
-        x_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-        mask=t_mask[:, None] & h_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    acc = x0
-
-    if HAS_BIAS:
-        bias_v = tl.load(b_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
-        acc += bias_v[None, :]
-
-    if HAS_POS:
-        pos = tl.load(pos_ptr + b * pos_stride_b + t_offs, mask=t_mask, other=0)
-
-    for l in tl.static_range(K):
-        w = tl.load(w_ptr + h_offs * K + (K - 1 - l), mask=h_mask, other=0.0).to(tl.float32)
-        if l == 0:
-            if HAS_POS:
-                valid = t_mask & (pos >= 0)
-            else:
-                valid = t_mask
-            acc += tl.where(valid[:, None], w[None, :] * x0, 0.0)
-        else:
-            t_src = t_offs - l
-            valid = t_mask & (t_src >= 0)
-            if HAS_POS:
-                valid = valid & (pos >= l)
-            x_lag = tl.load(
-                x_ptr + (b_s + t_src)[:, None] * H + h_offs[None, :],
-                mask=valid[:, None] & h_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            acc += tl.where(valid[:, None], w[None, :] * x_lag, 0.0)
-
-    out = acc * scale
-    tl.store(
-        out_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-        out.to(out_ptr.dtype.element_ty),
-        mask=t_mask[:, None] & h_mask[None, :],
-    )
-
-
-@triton.jit(do_not_specialize=["B", "S", "pos_stride_b"])
-def _static_short_conv_bwd_dx_kernel(
-    dout_ptr,
-    w_ptr,
-    pos_ptr,
-    dx_ptr,
-    B,
-    S,
-    pos_stride_b,
-    scale,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    HAS_POS: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-):
-    n_h_blocks: tl.constexpr = tl.cdiv(H, BLOCK_H)
-    t_block = tl.program_id(0).to(tl.int64)
-    pid1 = tl.program_id(1).to(tl.int64)
-    h_block = pid1 % n_h_blocks
-    b = pid1 // n_h_blocks
-
-    t_offs = t_block * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
-    t_mask = t_offs < S
-    h_offs = h_block * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
-    h_mask = h_offs < H
-    b_s = b * S
-
-    g0 = (
-        tl.load(
-            dout_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-            mask=t_mask[:, None] & h_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        * scale
-    )
-    acc = g0
-
-    for l in tl.static_range(K):
-        w = tl.load(w_ptr + h_offs * K + (K - 1 - l), mask=h_mask, other=0.0).to(tl.float32)
-        t_dst = t_offs + l
-        valid = t_mask & (t_dst < S)
-        if HAS_POS:
-            pos_dst = tl.load(pos_ptr + b * pos_stride_b + t_dst, mask=valid, other=0)
-            valid = valid & (pos_dst >= l)
-        if l == 0:
-            acc += tl.where(valid[:, None], w[None, :] * g0, 0.0)
-        else:
-            g_dst = (
-                tl.load(
-                    dout_ptr + (b_s + t_dst)[:, None] * H + h_offs[None, :],
-                    mask=valid[:, None] & h_mask[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                * scale
-            )
-            acc += tl.where(valid[:, None], w[None, :] * g_dst, 0.0)
-
-    tl.store(
-        dx_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-        acc.to(dx_ptr.dtype.element_ty),
-        mask=t_mask[:, None] & h_mask[None, :],
-    )
-
-
-@triton.jit(do_not_specialize=["B", "S", "pos_stride_b", "n_t_splits"])
-def _static_short_conv_bwd_dw_kernel(
-    x_ptr,
-    dout_ptr,
-    pos_ptr,
-    partial_w_ptr,
-    partial_b_ptr,
-    B,
-    S,
-    pos_stride_b,
-    n_t_splits,
-    scale,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    HAS_POS: tl.constexpr,
-    STORE_DW: tl.constexpr,
-    STORE_DB: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-):
-    split_global = tl.program_id(0).to(tl.int64)
-    b = split_global // n_t_splits
-    t_split = split_global % n_t_splits
-    h_block = tl.program_id(1).to(tl.int64)
-    lag = tl.program_id(2).to(tl.int64)
-
-    chunk = tl.cdiv(S, n_t_splits)
-    t_start = t_split * chunk
-    t_end = tl.minimum(t_start + chunk, S)
-
-    h_offs = h_block * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
-    h_mask = h_offs < H
-    b_s = b * S
-
-    acc_w = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    acc_b = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    t0 = t_start
-    while t0 < t_end:
-        t_offs = t0 + tl.arange(0, BLOCK_T).to(tl.int64)
-        t_mask = t_offs < t_end
-        t_src = t_offs - lag
-        valid = t_mask & (t_src >= 0)
-        if HAS_POS:
-            pos = tl.load(pos_ptr + b * pos_stride_b + t_offs, mask=t_mask, other=0)
-            valid = valid & (pos >= lag)
-
-        g = (
-            tl.load(
-                dout_ptr + (b_s + t_offs)[:, None] * H + h_offs[None, :],
-                mask=t_mask[:, None] & h_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            * scale
-        )
-        if STORE_DW:
-            x_lag = tl.load(
-                x_ptr + (b_s + t_src)[:, None] * H + h_offs[None, :],
-                mask=valid[:, None] & h_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            acc_w += tl.sum(tl.where(valid[:, None], g * x_lag, 0.0), axis=0)
-        if STORE_DB and lag == 0:
-            acc_b += tl.sum(tl.where(t_mask[:, None], g, 0.0), axis=0)
-        t0 += BLOCK_T
-
-    if STORE_DW:
-        tl.store(partial_w_ptr + (split_global * K + (K - 1 - lag)) * H + h_offs, acc_w, mask=h_mask)
-    if STORE_DB and lag == 0:
-        tl.store(partial_b_ptr + split_global * H + h_offs, acc_b, mask=h_mask)
-
-
-class _FusedStaticShortConv(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        hidden_states: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor | None,
-        position_ids: torch.Tensor | None,
-        scale: float,
-    ) -> torch.Tensor:
-        x = hidden_states.contiguous()
-        w = weight.contiguous()
-        b_tensor = bias.contiguous() if bias is not None else None
-        B, S, H = x.shape
-        K = w.shape[1]
-        pos, pos_stride_b = _normalize_position_ids(position_ids, B, S)
-        has_pos = pos is not None
-        has_bias = b_tensor is not None
-
-        out = torch.empty_like(x)
-        if B > 0 and S > 0 and H > 0:
-            block_h = _SHORT_CONV_STATIC_BLOCK_H
-            block_t = _SHORT_CONV_STATIC_BLOCK_T
-            n_h_blocks = triton.cdiv(H, block_h)
-            grid = (triton.cdiv(S, block_t), B * n_h_blocks)
-            _static_short_conv_fwd_kernel[grid](
-                x,
-                w,
-                b_tensor if has_bias else x,
-                pos if has_pos else x,
-                out,
-                B,
-                S,
-                pos_stride_b,
-                scale,
-                H=H,
-                K=K,
-                HAS_BIAS=has_bias,
-                HAS_POS=has_pos,
-                BLOCK_T=block_t,
-                BLOCK_H=block_h,
-            )
-
-        ctx.save_for_backward(x, w, pos)
-        ctx.has_bias = has_bias
-        ctx.bias_dtype = b_tensor.dtype if has_bias else None
-        ctx.pos_stride_b = pos_stride_b
-        ctx.scale = scale
-        ctx.K = K
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        x, w, pos = ctx.saved_tensors
-        dout = grad_out.contiguous()
-        B, S, H = x.shape
-        K = ctx.K
-        has_pos = pos is not None
-        pos_arg = pos if has_pos else x
-        scale = ctx.scale
-
-        needs_x = ctx.needs_input_grad[0]
-        needs_w = ctx.needs_input_grad[1]
-        needs_b = ctx.has_bias and ctx.needs_input_grad[2]
-
-        dx = None
-        if needs_x:
-            dx = torch.empty_like(x)
-            if B > 0 and S > 0 and H > 0:
-                block_h = _SHORT_CONV_STATIC_BLOCK_H
-                block_t = _SHORT_CONV_STATIC_BLOCK_T
-                n_h_blocks = triton.cdiv(H, block_h)
-                grid = (triton.cdiv(S, block_t), B * n_h_blocks)
-                _static_short_conv_bwd_dx_kernel[grid](
-                    dout,
-                    w,
-                    pos_arg,
-                    dx,
-                    B,
-                    S,
-                    ctx.pos_stride_b,
-                    scale,
-                    H=H,
-                    K=K,
-                    HAS_POS=has_pos,
-                    BLOCK_T=block_t,
-                    BLOCK_H=block_h,
-                )
-
-        dw = None
-        db = None
-        if needs_w or needs_b:
-            if B > 0 and S > 0 and H > 0:
-                n_t_splits = _short_conv_t_splits(B, S)
-                n_total_splits = B * n_t_splits
-                block_h = _SHORT_CONV_STATIC_BLOCK_H
-                block_t = _SHORT_CONV_STATIC_BLOCK_T
-                partial_w = (
-                    torch.empty((n_total_splits, K, H), device=x.device, dtype=torch.float32) if needs_w else x
-                )
-                partial_b = (
-                    torch.empty((n_total_splits, H), device=x.device, dtype=torch.float32) if needs_b else x
-                )
-                grid = (n_total_splits, triton.cdiv(H, block_h), K)
-                _static_short_conv_bwd_dw_kernel[grid](
-                    x,
-                    dout,
-                    pos_arg,
-                    partial_w,
-                    partial_b,
-                    B,
-                    S,
-                    ctx.pos_stride_b,
-                    n_t_splits,
-                    scale,
-                    H=H,
-                    K=K,
-                    HAS_POS=has_pos,
-                    STORE_DW=needs_w,
-                    STORE_DB=needs_b,
-                    BLOCK_T=block_t,
-                    BLOCK_H=block_h,
-                )
-                if needs_w:
-                    dw = partial_w.sum(dim=0).T.contiguous().to(w.dtype)
-                if needs_b:
-                    db = partial_b.sum(dim=0).to(ctx.bias_dtype)
-            else:
-                if needs_w:
-                    dw = torch.zeros_like(w)
-                if needs_b:
-                    db = torch.zeros((H,), device=x.device, dtype=ctx.bias_dtype)
-
-        return dx, dw, db, None, None
+    return (((windows * weights).sum(-1).reshape(B, S, H) + residual) * scale).to(input_dtype)
 
 
 def fused_static_short_conv(
@@ -1385,13 +896,6 @@ def fused_static_short_conv(
     conv_mask: torch.Tensor | None,
     scale: float,
 ) -> torch.Tensor:
-    """Causal depthwise static short convolution + optional bias + ``position_ids`` crossing-tap masking + residual + scale.
-
-    ``hidden_states``: ``[B, S, H]``.
-    ``weight``: ``[H, K]`` (or ``[H, 1, K]``) in ``Conv1d`` order where ``weight[h, K - 1 - l]`` weights ``x[t - l]``.
-    ``bias``: optional ``[H]``.
-    ``position_ids``: optional ``[1, S]``, ``[B, S]``, or ``[S]`` token positions; taps with ``pos < lag`` are zeroed.
-    """
     w = weight.squeeze(1) if weight.dim() == 3 else weight
     B, S, H = hidden_states.shape
     K = w.shape[1]
@@ -1404,7 +908,7 @@ def fused_static_short_conv(
         and conv_mask is None
         and 1 <= K <= _SHORT_CONV_MAX_K
     ):
-        return _FusedStaticShortConv.apply(hidden_states, w, bias, position_ids, float(scale))
+        return _FusedShortConv.apply(hidden_states, w, None, bias, position_ids, float(scale), True)
 
     input_dtype = hidden_states.dtype
     residual = hidden_states.float()
@@ -1414,8 +918,7 @@ def fused_static_short_conv(
     if position_ids is not None:
         pos = position_ids.view(-1, S)
         lags = torch.arange(K - 1, -1, -1, device=pos.device)
-        reach = (pos[:, :, None] >= lags).unsqueeze(-2)
-        windows = windows * reach
+        windows = windows * (pos[:, :, None] >= lags).unsqueeze(-2)
     out = (windows * w.float().view(1, 1, H, K)).sum(-1)
     if bias is not None:
         out = out + bias.float().view(1, 1, H)
@@ -1449,11 +952,12 @@ def _sigmoid_topk_router_fwd_kernel(
     eps,
 ):
     row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
-    row_mask = row_offs < n_rows
-    col_offs = tl.arange(0, BLOCK_E)
+    row_mask, col_offs = row_offs < n_rows, tl.arange(0, BLOCK_E)
     col_mask = col_offs < E
     mask_2d = row_mask[:, None] & col_mask[None, :]
-    logits = tl.load(logits_ptr + row_offs[:, None] * stride_l + col_offs[None, :], mask=mask_2d, other=0.0).to(tl.float32)
+    logits = tl.load(logits_ptr + row_offs[:, None] * stride_l + col_offs[None, :], mask=mask_2d, other=0.0).to(
+        tl.float32
+    )
     bias = tl.load(bias_ptr + col_offs, mask=col_mask, other=0.0).to(tl.float32)
     scores = tl.sigmoid(logits)
     biased = tl.where(mask_2d, scores + bias[None, :], -float("inf"))
@@ -1469,11 +973,12 @@ def _sigmoid_topk_router_fwd_kernel(
 
     denom = score_sum + eps
     tl.store(denom_ptr + row_offs, denom, mask=row_mask)
-    inv_denom_scale = scale / denom
     k_offs = tl.arange(0, BLOCK_K)
     k_mask = row_mask[:, None] & (k_offs[None, :] < TOP_K)
     sel_all = tl.load(sel_scores_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0.0)
-    tl.store(weights_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], sel_all * inv_denom_scale[:, None], mask=k_mask)
+    tl.store(
+        weights_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], sel_all * (scale / denom)[:, None], mask=k_mask
+    )
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -1491,40 +996,25 @@ def _sigmoid_topk_router_bwd_kernel(
     scale,
 ):
     row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
-    row_mask = row_offs < n_rows
-    k_offs = tl.arange(0, BLOCK_K)
+    row_mask, k_offs = row_offs < n_rows, tl.arange(0, BLOCK_K)
     k_mask = row_mask[:, None] & (k_offs[None, :] < TOP_K)
     dw = tl.load(dweights_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0.0).to(tl.float32)
     s = tl.load(sel_scores_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0.0).to(tl.float32)
     idx = tl.load(indices_ptr + row_offs[:, None] * TOP_K + k_offs[None, :], mask=k_mask, other=0).to(tl.int64)
-    denom = tl.load(denom_ptr + row_offs, mask=row_mask, other=1.0).to(tl.float32)
-
-    dot_dws = tl.sum(dw * s, axis=1)
-    inv_denom = 1.0 / denom
-    ds = scale * (dw * inv_denom[:, None] - dot_dws[:, None] * (inv_denom * inv_denom)[:, None])
-    dl = ds * s * (1.0 - s)
-    tl.store(dlogits_ptr + row_offs[:, None] * stride_dl + idx, dl, mask=k_mask)
+    inv_denom = 1.0 / tl.load(denom_ptr + row_offs, mask=row_mask, other=1.0).to(tl.float32)
+    ds = scale * (dw * inv_denom[:, None] - tl.sum(dw * s, axis=1)[:, None] * (inv_denom * inv_denom)[:, None])
+    tl.store(dlogits_ptr + row_offs[:, None] * stride_dl + idx, ds * s * (1.0 - s), mask=k_mask)
 
 
 class _FusedSigmoidTopKRouter(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        logits: torch.Tensor,
-        bias: torch.Tensor,
-        top_k: int,
-        routed_scaling_factor: float,
-        eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(ctx, logits, bias, top_k: int, routed_scaling_factor: float, eps: float):
         n_rows, E = logits.shape
-        BLOCK_E = triton.next_power_of_2(E)
-        BLOCK_K = triton.next_power_of_2(top_k)
         ROWS_PER_CTA = 4 if E <= 128 else 1
         weights = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
         indices = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.int64)
         sel_scores = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
         denom = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
-
         _sigmoid_topk_router_fwd_kernel[(triton.cdiv(n_rows, ROWS_PER_CTA),)](
             logits,
             bias,
@@ -1536,18 +1026,15 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
             logits.stride(0),
             E=E,
             TOP_K=top_k,
-            BLOCK_E=BLOCK_E,
-            BLOCK_K=BLOCK_K,
+            BLOCK_E=triton.next_power_of_2(E),
+            BLOCK_K=triton.next_power_of_2(top_k),
             ROWS_PER_CTA=ROWS_PER_CTA,
             scale=float(routed_scaling_factor),
             eps=float(eps),
             num_warps=4,
         )
         ctx.save_for_backward(indices, sel_scores, denom)
-        ctx.top_k = top_k
-        ctx.E = E
-        ctx.logits_dtype = logits.dtype
-        ctx.scale = float(routed_scaling_factor)
+        ctx.top_k, ctx.E, ctx.logits_dtype, ctx.scale = top_k, E, logits.dtype, float(routed_scaling_factor)
         ctx.mark_non_differentiable(indices)
         return weights, indices
 
@@ -1557,9 +1044,7 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         n_rows = indices.shape[0]
         dlogits = torch.zeros((n_rows, ctx.E), device=indices.device, dtype=ctx.logits_dtype)
         if n_rows > 0:
-            BLOCK_K = triton.next_power_of_2(ctx.top_k)
-            ROWS_PER_CTA = 4
-            _sigmoid_topk_router_bwd_kernel[(triton.cdiv(n_rows, ROWS_PER_CTA),)](
+            _sigmoid_topk_router_bwd_kernel[(triton.cdiv(n_rows, 4),)](
                 dweights.contiguous(),
                 indices,
                 sel_scores,
@@ -1568,8 +1053,8 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
                 n_rows,
                 dlogits.stride(0),
                 TOP_K=ctx.top_k,
-                BLOCK_K=BLOCK_K,
-                ROWS_PER_CTA=ROWS_PER_CTA,
+                BLOCK_K=triton.next_power_of_2(ctx.top_k),
+                ROWS_PER_CTA=4,
                 scale=ctx.scale,
                 num_warps=4,
             )
@@ -1577,13 +1062,8 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
 
 
 def fused_sigmoid_topk_router(
-    logits: torch.Tensor,
-    bias: torch.Tensor,
-    top_k: int,
-    routed_scaling_factor: float,
-    eps: float = 1e-20,
+    logits: torch.Tensor, bias: torch.Tensor, top_k: int, routed_scaling_factor: float, eps: float = 1e-20
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused ``sigmoid(logits)``, ``bias``-steered top-k, gather, renormalization, and ``routed_scaling_factor``."""
     E = logits.shape[-1]
     if (
         inkling2_fused_enabled()
@@ -1597,9 +1077,7 @@ def fused_sigmoid_topk_router(
         and logits.shape[0] > 0
     ):
         return _FusedSigmoidTopKRouter.apply(logits, bias, int(top_k), float(routed_scaling_factor), float(eps))
-
     scores = torch.sigmoid(logits)
     indices = torch.topk(scores + bias, top_k, dim=-1, sorted=False).indices
     weights = scores.gather(1, indices)
-    weights = weights / (weights.sum(dim=-1, keepdim=True) + eps)
-    return weights * routed_scaling_factor, indices
+    return (weights / (weights.sum(dim=-1, keepdim=True) + eps)) * routed_scaling_factor, indices
