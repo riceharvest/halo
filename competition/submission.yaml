@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: ["modal", "nebius"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Vectorized multi-worker CPU tokenization across 4 Halo model families (1.53x-3.37x)"
+title: "Vectorized Arrow-backed multi-worker CPU data-processing across 4 Halo model families (2.01x-3.69x)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Pure CPU tokenization pipeline optimization with 0% GPU/model file overlap, verified bit-exact across qwen3-4b, inkling2-small, gpt-oss-20b, and gemma4-26b-a4b."
+description: "Pure CPU data-processing pipeline optimization with 0% GPU/model file overlap, verified bit-exact across qwen3-4b, gpt-oss-20b, inkling2-small, and gemma4-26b-a4b."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,7 +54,7 @@ base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py run qwen3-4b-tokenization-cpu16 --base 2e91de0e3aab1387d608845ecc3ec119c7924775 --repeats 3"
+  command: "python scripts/benchmarks/reference/compare.py run qwen3-4b-data-processing-cpu16 --base b33183caa566f75af85d7d9d71b53f28ac91bd47 --repeats 3"
   config: ""
   gpus: 1
   hardware: "H200"
@@ -68,18 +68,18 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "text tokens per second"
-  unit: "text-tokens/s"
-  baseline: 2371170.8
-  value: 6535754.4
+  metric: "input rows per second"
+  unit: "rows/s"
+  baseline: 3206.3
+  value: 11846.9
   repeats: 3
   seed: 0
-  conditions: "16 pinned CPUs on Brev/Nebius H200 host inside halo:hopper-1.3.0, 3 repeats"
+  conditions: "16 pinned CPUs (taskset -c 0-15), 3 repeats, cold launches"
   points:
-    - {label: "qwen3-4b-tokenization-cpu16", baseline: 2371170.8, value: 6535754.4}
-    - {label: "inkling2-small-tokenization-cpu16", baseline: 2983525.4, value: 6244736.2}
-    - {label: "gpt-oss-20b-tokenization-cpu16", baseline: 2625345.8, value: 5471558.8}
-    - {label: "gemma4-26b-a4b-tokenization-cpu16", baseline: 2603471.2, value: 3975067.0}
+    - {label: "qwen3-4b-data-processing-cpu16", baseline: 3206.3, value: 11846.9}
+    - {label: "gpt-oss-20b-data-processing-cpu16", baseline: 3071.9, value: 9830.9}
+    - {label: "inkling2-small-data-processing-cpu16", baseline: 3040.4, value: 9030.2}
+    - {label: "gemma4-26b-a4b-data-processing-cpu16", baseline: 2931.6, value: 5889.3}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,10 +89,10 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "tokenization"
+  category: "data-processing"
   dataset: "HuggingFaceFW/fineweb"
   subset: "sample-10BT"
-  dataset_reason: "Matches reference benchmark qwen3-4b-tokenization-cpu16"
+  dataset_reason: "Matches reference benchmark qwen3-4b-data-processing-cpu16"
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -153,4 +153,4 @@ artifacts: []
 agents: [{name: "Antigravity", model: "claude-sonnet-4-5"}]
 notes: "0% file overlap with opt-inkling."
 limitations: "CPU tokenization only; GPU step time is addressed separately on opt-inkling."
-extra: {model: "Qwen/Qwen3-4B-Instruct-2507", reference_row: "qwen3-4b-tokenization-cpu16"}
+extra: {model: "Qwen/Qwen3-4B-Instruct-2507", reference_row: "qwen3-4b-data-processing-cpu16"}
