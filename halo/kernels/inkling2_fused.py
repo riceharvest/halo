@@ -289,8 +289,10 @@ def _bar_fwd_scores_kernel(
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     nk = n * K + k
-    x_ptr = p_ptr + n * H if k == K_prev else b_ptr + (n * K_prev + k) * H
-    x = tl.load(x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    if k == K_prev:
+        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
     tl.store(rstd_ptr + nk, rstd)
     x_hat = x * rstd
@@ -324,8 +326,10 @@ def _bar_fwd_out_kernel(
         nk = n * K + k
         w = tl.load(w_ptr + nk * Q + q)
         rstd = tl.load(rstd_ptr + nk)
-        base = tl.where(k == K_prev, p_ptr + n * H, b_ptr + (n * K_prev + k) * H)
-        x = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+        if k == K_prev:
+            x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+        else:
+            x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (w * rstd) * x
     tl.store(out_ptr + (n * Q + q) * H + cols, acc, mask=mask)
 
@@ -349,8 +353,10 @@ def _bar_bwd_dw_kernel(
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     nk = n * K + k
-    x_ptr = p_ptr + n * H if k == K_prev else b_ptr + (n * K_prev + k) * H
-    x = tl.load(x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    if k == K_prev:
+        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + nk)
     x_hat = x * rstd
     for q in range(0, Q):
@@ -381,8 +387,10 @@ def _bar_bwd_dx_kernel(
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
     nk = n * K + k
-    x_ptr = p_ptr + n * H if k == K_prev else b_ptr + (n * K_prev + k) * H
-    x = tl.load(x_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    if k == K_prev:
+        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + nk)
     x_hat = x * rstd
     g_xhat = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -394,8 +402,10 @@ def _bar_bwd_dx_kernel(
         g_xhat += w * g + ds * qv
     dot = tl.sum(g_xhat * x_hat, axis=0) / H
     dx = rstd * (g_xhat - x_hat * dot)
-    dx_ptr = dp_ptr + n * H if k == K_prev else db_ptr + (n * K_prev + k) * H
-    tl.store(dx_ptr + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+    if k == K_prev:
+        tl.store(dp_ptr + n * H + cols, dx.to(dp_ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(db_ptr + (n * K_prev + k) * H + cols, dx.to(db_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "K", "K_prev", "Q", "n_splits"])
@@ -427,8 +437,10 @@ def _bar_bwd_dq_partial_kernel(
         k = nk - n * K
         ds = tl.load(ds_ptr + nk * Q + q)
         rstd = tl.load(rstd_ptr + nk)
-        base = tl.where(k == K_prev, p_ptr + n * H, b_ptr + (n * K_prev + k) * H)
-        x = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+        if k == K_prev:
+            x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+        else:
+            x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (ds * rstd) * x
     tl.store(partial_ptr + (split * Q + q) * H + cols, acc, mask=mask)
 
@@ -1507,7 +1519,7 @@ class _FusedSigmoidTopKRouter(torch.autograd.Function):
         n_rows, E = logits.shape
         BLOCK_E = triton.next_power_of_2(E)
         BLOCK_K = triton.next_power_of_2(top_k)
-        ROWS_PER_CTA = 4
+        ROWS_PER_CTA = 4 if E <= 128 else 1
         weights = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
         indices = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.int64)
         sel_scores = torch.empty((n_rows, top_k), device=logits.device, dtype=torch.float32)
