@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 from pathlib import Path
 
 import safetensors.torch as st
+import torch
 
 _PROJ_MAP = {
     ".self_attn.q_proj.linear.": ".attn.wq_du.",
@@ -27,14 +29,51 @@ def convert_hf_key_to_vllm(key: str) -> str:
     raise ValueError(f"Unsupported Inkling-2-Mini LoRA key for vLLM export: {key!r}")
 
 
-def export_inkling2_vllm_lora(adapter_dir: Path, output_dir: Path) -> Path:
+def _lora_scale(cfg: dict) -> float:
+    r = float(cfg["r"])
+    alpha = float(cfg["lora_alpha"])
+    return alpha / math.sqrt(r) if cfg.get("use_rslora") else alpha / r
+
+
+def export_inkling2_vllm_lora(
+    adapter_dir: Path,
+    output_dir: Path,
+    *,
+    sft_lora: Path | None = None,
+) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
     cfg["target_modules"] = list(_VLLM_TARGET_MODULES)
-    (output_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     tensors = st.load_file(str(adapter_dir / "adapter_model.safetensors"))
     converted = {convert_hf_key_to_vllm(k): v for k, v in tensors.items()}
+
+    if sft_lora is not None:
+        sft_cfg = json.loads((sft_lora / "adapter_config.json").read_text(encoding="utf-8"))
+        sft_tensors = {
+            convert_hf_key_to_vllm(k): v
+            for k, v in st.load_file(str(sft_lora / "adapter_model.safetensors")).items()
+        }
+        if set(sft_tensors) != set(converted):
+            raise ValueError("SFT and Stage-2 LoRA adapters do not cover the same tensor keys.")
+        scale1 = _lora_scale(sft_cfg)
+        scale2 = _lora_scale(cfg)
+        r_total = int(sft_cfg["r"]) + int(cfg["r"])
+        cfg["r"] = r_total
+        cfg["lora_alpha"] = r_total
+        cfg["use_rslora"] = False
+        stacked: dict[str, torch.Tensor] = {}
+        for k, v2 in converted.items():
+            v1 = sft_tensors[k]
+            if k.endswith(".lora_A.weight"):
+                stacked[k] = torch.cat([v1.to(v2.dtype), v2], dim=0)
+            elif k.endswith(".lora_B.weight"):
+                stacked[k] = torch.cat([v1.float() * scale1, v2.float() * scale2], dim=1).to(v2.dtype)
+            else:
+                raise ValueError(f"Unexpected LoRA tensor key during rank stacking: {k!r}")
+        converted = stacked
+
+    (output_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     st.save_file(converted, str(output_dir / "adapter_model.safetensors"))
     for extra in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
         src = adapter_dir / extra
@@ -47,8 +86,9 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Export Halo HF-PEFT Inkling-2-Mini adapter to vLLM Inkling2 LoRA format.")
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--sft-lora", type=Path, default=None, help="Optional Stage-1 SFT HF-PEFT adapter to rank-stack.")
     args = p.parse_args()
-    export_inkling2_vllm_lora(args.source, args.output)
+    export_inkling2_vllm_lora(args.source, args.output, sft_lora=args.sft_lora)
     return 0
 
 
