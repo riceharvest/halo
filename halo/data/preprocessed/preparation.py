@@ -1,20 +1,38 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
 import logging
+import multiprocessing as mp
 import os
+import uuid
+from array import array
 from dataclasses import asdict
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.ipc as ipc
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    _PACK_BATCH_ROWS,
+    _TRL_PACKERS,
+    coordinated_pack,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.text_pieces import encode_text_documents
+from halo.data.pipeline.text_rows import PACKED_TEXT_FEATURES
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
-from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
+from halo.data.preprocessed.tokenization import (
+    _report_dropped_rows,
+    resolve_label_eos_token_ids,
+    tokenize_dataset,
+    tokenize_vlm_dataset,
+)
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +136,138 @@ def _resolve_baked_splits(dataset: Dataset | DatasetDict) -> tuple[Dataset | Non
     return dataset.get("train"), dataset[test_source] if test_source else None
 
 
+_FUSED_TEXT_STATE: dict[str, Any] = {}
+
+
+def _fused_text_worker(task: tuple[int, int, int, str]) -> tuple[str, bool, int]:
+    wid, start, end, prefix = task
+    state = _FUSED_TEXT_STATE
+    col = state["column"]
+    tokenizer = state["tokenizer"]
+    eos_id = state["eos_id"]
+    add_eos = state["add_eos"]
+    max_length = state["max_length"]
+    packer = state["packer"]
+    schema = state["schema"]
+
+    texts = col.slice(start, end - start).to_pylist()
+    tables: list[pa.Table] = []
+    had_drops = False
+    kept_total = 0
+    for off in range(0, len(texts), _PACK_BATCH_ROWS):
+        batch = texts[off : off + _PACK_BATCH_ROWS]
+        docs = [t for t in batch if isinstance(t, str) and t]
+        encoded = encode_text_documents(tokenizer, docs)
+        offsets = array("i", [0])
+        values = array("i")
+        pos = 0
+        for ids in encoded:
+            n = len(ids)
+            if add_eos:
+                values.extend(ids)
+                values.append(eos_id)
+                pos += n + 1
+                offsets.append(pos)
+            elif n > 0:
+                values.extend(ids)
+                pos += n
+                offsets.append(pos)
+        kept_batch = len(offsets) - 1
+        kept_total += kept_batch
+        if kept_batch != len(batch):
+            had_drops = True
+        if kept_batch:
+            ids_arr = pa.ListArray.from_arrays(pa.array(offsets, type=pa.int32()), pa.array(values, type=pa.int32()))
+            tok_tbl = pa.Table.from_arrays([ids_arr], schema=schema)
+            tables.append(tok_tbl if had_drops else packer(tok_tbl, max_length))
+    out_tbl = (
+        pa.concat_tables(tables)
+        if tables
+        else pa.Table.from_arrays([pa.array([], type=pa.list_(pa.int32()))], schema=schema)
+    )
+    shm_path = f"/dev/shm/{prefix}_{wid}.arrow"
+    with pa.OSFile(shm_path, "wb") as sink, ipc.new_file(sink, out_tbl.schema) as writer:
+        writer.write_table(out_tbl)
+    return shm_path, had_drops, kept_total
+
+
+def _try_fused_text_tokenize_and_pack(
+    split_data: Dataset,
+    tokenizer: Any,
+    config: PreprocessingConfig,
+    split: str,
+) -> Dataset | None:
+    num_proc = resolve_map_num_proc(config.num_proc)
+    if (
+        config.is_vlm
+        or config.mode != "text"
+        or not config.pack_sequences
+        or config.tokenizer_backend != "hf"
+        or config.packing_strategy not in _TRL_PACKERS
+        or num_proc <= 1
+        or len(split_data) == 0
+        or get_global_world_size() > 1
+        or getattr(split_data, "_indices", None) is not None
+        or not os.path.isdir("/dev/shm")
+        or "fork" not in mp.get_all_start_methods()
+    ):
+        return None
+    table = split_data.data.table
+    if config.text_field not in table.column_names:
+        return None
+    eos_id = tokenizer.eos_token_id
+    add_eos = config.append_eos and eos_id is not None
+    encode_text_documents(tokenizer, [])
+    packer = _TRL_PACKERS[config.packing_strategy]
+    n = len(table)
+    num_batches = (n + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS
+    batches_per_worker = max(1, (num_batches + num_proc - 1) // num_proc)
+    prefix = f"halo_fused_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    tasks = [
+        (w, w * batches_per_worker * _PACK_BATCH_ROWS, min(n, (w + 1) * batches_per_worker * _PACK_BATCH_ROWS), prefix)
+        for w in range(num_proc)
+        if w * batches_per_worker * _PACK_BATCH_ROWS < n
+    ]
+    _FUSED_TEXT_STATE.clear()
+    _FUSED_TEXT_STATE.update(
+        {
+            "column": table.column(config.text_field),
+            "tokenizer": tokenizer,
+            "eos_id": eos_id,
+            "add_eos": add_eos,
+            "max_length": config.max_length,
+            "packer": packer,
+            "schema": PACKED_TEXT_FEATURES.arrow_schema,
+        }
+    )
+    results: list[tuple[str, bool, int]] = []
+    try:
+        with mp.get_context("fork").Pool(len(tasks)) as pool:
+            results = pool.map(_fused_text_worker, tasks)
+        kept_total = sum(r[2] for r in results)
+        _report_dropped_rows(
+            n,
+            kept_total,
+            config,
+            split,
+            stage="tokenization",
+            cause=(
+                "a wrong field name (check conversation_field / text_field) or an "
+                "assistant_message_template that does not match the rendered assistant turn"
+            ),
+            context=f"tokenization of '{split}' (rows over max_length={config.max_length})",
+        )
+        if any(had_drops for _, had_drops, _ in results):
+            return None
+        tables = [ipc.open_file(pa.memory_map(shm_path, "r")).read_all() for shm_path, _, _ in results]
+        return Dataset(pa.concat_tables(tables))
+    finally:
+        _FUSED_TEXT_STATE.clear()
+        for shm_path, _, _ in results:
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
+
+
 def _tokenize_splits(
     splits: dict[str, Dataset | None],
     tokenizer_or_processor: Any,
@@ -128,6 +278,10 @@ def _tokenize_splits(
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
+            continue
+        fused = _try_fused_text_tokenize_and_pack(split_data, tokenizer_or_processor, config, split)
+        if fused is not None:
+            tokenized[split] = fused
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
