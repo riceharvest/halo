@@ -176,10 +176,13 @@ def _fused_text_worker(task: tuple[int, int, int, str]) -> tuple[str, bool, int]
         kept_total += kept_batch
         if kept_batch != len(batch):
             had_drops = True
-        if kept_batch:
+            tables.clear()
+        elif not had_drops and kept_batch:
             ids_arr = pa.ListArray.from_arrays(pa.array(offsets, type=pa.int32()), pa.array(values, type=pa.int32()))
             tok_tbl = pa.Table.from_arrays([ids_arr], schema=schema)
-            tables.append(tok_tbl if had_drops else packer(tok_tbl, max_length))
+            tables.append(packer(tok_tbl, max_length))
+    if had_drops:
+        return "", True, kept_total
     out_tbl = (
         pa.concat_tables(tables)
         if tables
@@ -264,7 +267,7 @@ def _try_fused_text_tokenize_and_pack(
     finally:
         _FUSED_TEXT_STATE.clear()
         for shm_path, _, _ in results:
-            if os.path.exists(shm_path):
+            if shm_path and os.path.exists(shm_path):
                 os.unlink(shm_path)
 
 

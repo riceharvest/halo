@@ -6,7 +6,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 from halo.data.conversation import (
     chat_template_kwargs,
@@ -385,7 +385,7 @@ def _probe_fast_template(
 def _get_fast_template(
     tokenizer: PreTrainedTokenizer, *, add_generation_prompt: bool, template_kwargs: dict[str, Any]
 ) -> _FastChatTemplate | None:
-    if "tools" in template_kwargs:
+    if "tools" in template_kwargs or not isinstance(tokenizer, PreTrainedTokenizerBase):
         return None
     try:
         key = (add_generation_prompt, tuple(sorted(template_kwargs.items())))
