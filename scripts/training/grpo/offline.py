@@ -3,6 +3,8 @@
 
 from functools import partial
 
+from peft import PeftModel
+
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
@@ -124,8 +126,6 @@ def main():
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )
     if args.init_adapter_path:
-        from peft import PeftModel
-
         model = PeftModel.from_pretrained(model, args.init_adapter_path).merge_and_unload()
         for attr in ("_hf_peft_config_loaded", "peft_config"):
             if hasattr(model, attr):

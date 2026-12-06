@@ -51,8 +51,7 @@ def export_inkling2_vllm_lora(
     if sft_lora is not None:
         sft_cfg = json.loads((sft_lora / "adapter_config.json").read_text(encoding="utf-8"))
         sft_tensors = {
-            convert_hf_key_to_vllm(k): v
-            for k, v in st.load_file(str(sft_lora / "adapter_model.safetensors")).items()
+            convert_hf_key_to_vllm(k): v for k, v in st.load_file(str(sft_lora / "adapter_model.safetensors")).items()
         }
         if set(sft_tensors) != set(converted):
             raise ValueError("SFT and Stage-2 LoRA adapters do not cover the same tensor keys.")
