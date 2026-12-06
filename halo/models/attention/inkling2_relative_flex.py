@@ -9,7 +9,6 @@ from __future__ import annotations
 import functools
 import importlib.util
 import logging
-import os
 from typing import NamedTuple
 
 import torch
@@ -19,12 +18,13 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_str
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 
 
 def inkling_far_backend() -> str:
-    raw = (os.environ.get("HALO_INKLING_FAR_BACKEND") or "").strip().lower() or "auto"
+    raw = (env_str("HALO_INKLING_FAR_BACKEND") or "").strip().lower() or "auto"
     return raw if raw in ("auto", "flash", "triton") else "auto"
 
 

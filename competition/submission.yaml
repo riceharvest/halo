@@ -152,11 +152,12 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: ["https://huggingface.co/datasets/dario000000/halo-trajectories-day4"]
+trajectories: ["https://huggingface.co/datasets/darioooooo0o/halo-agent-trajectories"]
 builds_on: []
 writeup: ""
-artifacts: []
-agents: [{name: "Antigravity", model: "claude-sonnet-4-5"}]
+artifacts:
+  - "competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json"
+agents: [{name: "Antigravity", model: "gemini-3.1-pro"}]
 notes: "0% file overlap with opt-hf. 32k batch=1 OOMs on base and fits on head at 4,089.1 tok/s/GPU (133.5 GiB). Cross-model H200 checks (4096x1): muse-glimmer-30b-sft-lora-1gpu 1.259x, gpt-oss-20b-sft-ep2 1.020x."
 limitations: "Measured on H200 (sm_90)."
 extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}

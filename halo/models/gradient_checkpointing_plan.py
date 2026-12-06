@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +14,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_float, env_str
 from halo.models.gradient_checkpointing import _declares_non_reentrant
 from halo.models.introspection.loops import layer_passes
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, layer_module_index
@@ -336,16 +336,13 @@ def apply_checkpointing_mask(model: torch.nn.Module, unchecked_layers: set[int])
 
 
 def recompute_ledger_mode() -> str:
-    raw = (os.environ.get("HALO_RECOMPUTE_LEDGER") or "").strip().lower()
+    raw = (env_str("HALO_RECOMPUTE_LEDGER") or "").strip().lower()
     mode = {"0": "off", "1": "on"}.get(raw, raw) or "auto"
     return mode if mode in ("off", "auto", "on") else "auto"
 
 
 def recompute_ledger_budget_bytes() -> int | None:
-    try:
-        val = float(os.environ.get("HALO_RECOMPUTE_LEDGER_GB", "0") or 0.0)
-    except ValueError:
-        val = 0.0
+    val = env_float("HALO_RECOMPUTE_LEDGER_GB", 0.0)
     return int(val * (1 << 30)) if val > 0 else None
 
 

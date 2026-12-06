@@ -1,18 +1,5 @@
-"""Fused Triton kernels for Inkling 2 / Inkling-2-Mini's hot fp32 residual, message-gate, and short-conv ops:
-
-1. :func:`fused_dual_rms_norm_cat`: unweighted RMSNorm of ``hidden_states`` and ``message`` written directly into a
-   single concatenated buffer at the projection's dtype (eliminates two fp32 casts, two unfused RMSNorms, a ``cat``,
-   and a bf16 cast).
-2. :func:`fused_message_gate_mix`: ``(1 - tanh(forget_logits)) * hidden_states + tanh(message_logits) * message`` in
-   fp32 from native-dtype operands (eliminates fp32 casts, unfused ``tanh`` / ``tanh_backward``, and elementwise ops).
-3. :func:`fused_block_attn_residual`: unweighted RMSNorm + scaled dot-product attention over the block axis in fp32
-   without materialising an fp32 ``[N, K, H]`` tensor or launching fp32 GEMM/GEMV kernels.
-4. :func:`fused_dynamic_short_conv`: causal dynamic short convolution + ``position_ids`` crossing-tap masking +
-   residual add + output scale in fp32 registers from native-dtype operands (eliminates fp32 casts, ``F.pad``,
-   ``unfold``, and ``K``x intermediate slabs).
-5. :func:`fused_static_short_conv`: causal depthwise static short convolution + optional bias + ``position_ids``
-   crossing-tap masking + residual add + output scale in fp32 registers from native-dtype operands.
-"""
+"""Fused Triton kernels for Inkling 2 / Inkling-2-Mini's hot fp32 ops: dual RMSNorm+cat, message-gate mix,
+block-attention residual (single tensor and zero-cat pair), and causal dynamic/static short convolutions."""
 
 from __future__ import annotations
 

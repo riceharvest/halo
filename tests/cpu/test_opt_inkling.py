@@ -484,3 +484,7 @@ def test_fused_block_attn_residual_pair_mixed_dtype_cuda_parity(b_dtype, p_dtype
     assert (b1.grad.float() - b2.grad.float()).abs().max().item() < 5e-3
     assert (p1.grad.float() - p2.grad.float()).abs().max().item() < 5e-3
     assert (q1.grad.float() - q2.grad.float()).abs().max().item() < 2e-2
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
