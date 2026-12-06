@@ -12,15 +12,15 @@
 
 ## What changed and why
 
-`opt-hf` optimizes Halo's CPU dataset tokenization and Arrow packing pipeline across Hugging Face `datasets.map` workers without touching any GPU kernels, optimizers, or model definitions (zero overlap with `opt-inkling`). By eliminating redundant tokenizer pickling (`_FORK_REGISTRY`), returning Arrow tables directly from batched text processors, and batching tokenizer encode calls across pinned 16-CPU workers, end-to-end `data-processing` throughput increases **2.01x–3.69x** across all four tested model families with bit-identical `input_ids` and `seq_lengths` batch digests.
+`opt-hf` optimizes Halo's CPU dataset tokenization and Arrow packing pipeline across Hugging Face `datasets.map` workers without touching any GPU kernels, optimizers, or model definitions (zero overlap with `opt-inkling`). By eliminating redundant tokenizer pickling (`_FORK_REGISTRY`), returning Arrow tables directly from batched text processors, fusing text tokenization and packing via `/dev/shm` zero-copy Arrow IPC, and dispatching non-plan tokenizers through `encode_batch_fast`, end-to-end `data-processing` throughput increases **2.24x–3.80x** across all four tested model families with bit-identical `input_ids` and `seq_lengths` batch digests.
 
 ## Result
 
-Measured on 16 pinned CPUs (`taskset -c 0-15`, 3 repeats, cold launches, `b33183ca` vs `7c53096e`):
-- Headline (`qwen3-4b-data-processing-cpu16`): **3,206.3 -> 11,846.9 rows/s (3.695x, +269.5%)** (`all checks pass`)
-- `gpt-oss-20b-data-processing-cpu16`: **3,071.9 -> 9,830.9 rows/s (3.200x, +220.0%)** (`all checks pass`)
-- `inkling2-small-data-processing-cpu16`: **3,040.4 -> 9,030.2 rows/s (2.970x, +197.0%)** (`all checks pass`)
-- `gemma4-26b-a4b-data-processing-cpu16`: **2,931.6 -> 5,889.3 rows/s (2.009x, +100.9%)** (`all checks pass`)
+Measured on 16 pinned CPUs (`taskset -c 0-15`, 3 repeats, cold launches, `b33183ca` vs `bcab61b6`):
+- Headline (`qwen3-4b-data-processing-cpu16`): **2,632.2 -> 9,993.0 rows/s (3.796x, +279.6%)** (`all checks pass`)
+- `gpt-oss-20b-data-processing-cpu16`: **2,606.5 -> 8,598.5 rows/s (3.299x, +229.9%)** (`all checks pass`)
+- `inkling2-small-data-processing-cpu16`: **2,832.4 -> 8,139.3 rows/s (2.874x, +187.4%)** (`all checks pass`)
+- `gemma4-26b-a4b-data-processing-cpu16`: **2,582.8 -> 5,793.4 rows/s (2.243x, +124.3%)** (`all checks pass`)
 
 ## How to reproduce
 

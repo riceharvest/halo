@@ -31,7 +31,7 @@ track: "opt-hf"
 partner_tracks: ["modal", "nebius"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Vectorized Arrow-backed multi-worker CPU data-processing across 4 Halo model families (2.01x-3.69x)"
+title: "Vectorized Arrow-backed multi-worker CPU data-processing across 4 Halo model families (2.24x-3.80x)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "Pure CPU data-processing pipeline optimization with 0% GPU/model file overlap, verified bit-exact across qwen3-4b, gpt-oss-20b, inkling2-small, and gemma4-26b-a4b."
@@ -70,16 +70,16 @@ run:
 result:
   metric: "input rows per second"
   unit: "rows/s"
-  baseline: 3206.3
-  value: 11846.9
+  baseline: 2632.2
+  value: 9993.0
   repeats: 3
   seed: 0
   conditions: "16 pinned CPUs (taskset -c 0-15), 3 repeats, cold launches"
   points:
-    - {label: "qwen3-4b-data-processing-cpu16", baseline: 3206.3, value: 11846.9}
-    - {label: "gpt-oss-20b-data-processing-cpu16", baseline: 3071.9, value: 9830.9}
-    - {label: "inkling2-small-data-processing-cpu16", baseline: 3040.4, value: 9030.2}
-    - {label: "gemma4-26b-a4b-data-processing-cpu16", baseline: 2931.6, value: 5889.3}
+    - {label: "qwen3-4b-data-processing-cpu16", baseline: 2632.2, value: 9993.0}
+    - {label: "gpt-oss-20b-data-processing-cpu16", baseline: 2606.5, value: 8598.5}
+    - {label: "inkling2-small-data-processing-cpu16", baseline: 2832.4, value: 8139.3}
+    - {label: "gemma4-26b-a4b-data-processing-cpu16", baseline: 2582.8, value: 5793.4}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
