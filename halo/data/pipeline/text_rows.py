@@ -163,7 +163,7 @@ def build_chat_row_processor(
 
 
 _FORK_SLOT_COUNTER = itertools.count(1)
-_FORK_REGISTRY: dict[int, tuple[PreTrainedTokenizer, pa.Schema]] = {}
+_fork_registry: dict[int, tuple[PreTrainedTokenizer, pa.Schema]] = {}
 
 
 class _TextBatchProcessor:
@@ -194,7 +194,7 @@ class _TextBatchProcessor:
         self.fallback_name_or_path = fallback_name_or_path
 
     def _resolve(self) -> tuple[PreTrainedTokenizer, pa.Schema]:
-        entry = _FORK_REGISTRY.get(self.slot_id)
+        entry = _fork_registry.get(self.slot_id)
         if entry is not None:
             return entry
         if not self.fallback_name_or_path:
@@ -202,7 +202,7 @@ class _TextBatchProcessor:
         tok = AutoTokenizer.from_pretrained(self.fallback_name_or_path, local_files_only=True)
         encode_text_documents(tok, [])
         schema = (PACKED_TEXT_FEATURES if self.packed else TEXT_BATCH_FEATURES).arrow_schema
-        _FORK_REGISTRY[self.slot_id] = (tok, schema)
+        _fork_registry[self.slot_id] = (tok, schema)
         return tok, schema
 
     def __call__(self, batch: dict[str, list]) -> dict[str, list] | pa.Table:
@@ -279,7 +279,7 @@ def build_text_batch_processor(
     encode_text_documents(tokenizer, [])
     arrow_schema = (PACKED_TEXT_FEATURES if packed else TEXT_BATCH_FEATURES).arrow_schema
     slot_id = next(_FORK_SLOT_COUNTER)
-    _FORK_REGISTRY[slot_id] = (tokenizer, arrow_schema)
+    _fork_registry[slot_id] = (tokenizer, arrow_schema)
     processor = _TextBatchProcessor(
         slot_id=slot_id,
         max_length=max_length,

@@ -403,5 +403,24 @@ def test_ascii_punct_and_prewarm_vocab_pieces_match_reference():
     assert arr.to_pylist() == [ids + [tokenizer.eos_token_id] for ids in _reference(tokenizer, docs)]
 
 
+def test_o200k_union_class_projects_to_ascii_and_ascii_punct():
+    o200k = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    tokenizer = _fast_tokenizer(pattern=o200k)
+    plan = _resolved_plan(tokenizer)
+    assert plan is not None
+    assert plan.ascii is not None
+    assert plan.ascii_punct is not None
+    docs = [
+        "Hello, World! It\u2019s 2026 \u2014 GPT-OSS & Inkling-2 work.",
+        "CamelCase HTTPServer 12345 \u201cquoted\u201d\n\nNext line.",
+        "caf\u00e9 na\u00efve \u4f60\u597d",
+    ]
+    assert encode_text_documents(tokenizer, docs) == _reference(tokenizer, docs)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

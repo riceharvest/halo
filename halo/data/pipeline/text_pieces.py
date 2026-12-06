@@ -37,17 +37,34 @@ _SELF_CHECK_TEXTS = (
 
 _NON_ASCII_RUN = re.compile(r"[^\x00-\x7f]+")
 
-# Safe non-ASCII characters in U+0080..U+27FF that are none of \p{L}, \p{N}, \s (e.g. smart quotes, dashes, bullets,
-# currency/math symbols). Any document matching no character in ``_UNSAFE_NON_ASCII`` is mathematically identical under
-# the ASCII+punct projection when the pattern only uses \p{L}, \p{N}, \s, \S and ASCII literals.
-_PUNCT_SAFE_ESCAPES = frozenset((r"\p{L}", r"\p{N}", r"\s", r"\S", r"\r", r"\n", r"\t"))
-_UNSAFE_NON_ASCII_CACHE: re.Pattern[str] | None = None
+# Safe non-ASCII characters in U+0080..U+27FF that are none of \p{L}, \p{N}, \p{M}, \s (e.g. smart quotes, dashes,
+# bullets, currency/math symbols). Any document matching no character in ``_unsafe_non_ascii_pattern()`` is
+# mathematically identical under the ASCII+punct projection when the pattern only uses these escapes and ASCII literals.
+_PUNCT_SAFE_ESCAPES = frozenset(
+    (
+        r"\p{L}",
+        r"\p{Lu}",
+        r"\p{Ll}",
+        r"\p{Lt}",
+        r"\p{Lm}",
+        r"\p{Lo}",
+        r"\p{N}",
+        r"\p{Nd}",
+        r"\p{M}",
+        r"\s",
+        r"\S",
+        r"\r",
+        r"\n",
+        r"\t",
+    )
+)
+_unsafe_non_ascii_cache: re.Pattern[str] | None = None
 
 
 def _unsafe_non_ascii_pattern() -> re.Pattern[str]:
-    global _UNSAFE_NON_ASCII_CACHE
-    if _UNSAFE_NON_ASCII_CACHE is None:
-        is_lns = regex.compile(r"[\p{L}\p{N}\s]").match
+    global _unsafe_non_ascii_cache
+    if _unsafe_non_ascii_cache is None:
+        is_lns = regex.compile(r"[\p{L}\p{N}\p{M}\s]").match
         ranges: list[tuple[int, int]] = []
         start = prev = -1
         for cp in range(0x80, 0x2800):
@@ -62,8 +79,8 @@ def _unsafe_non_ascii_pattern() -> re.Pattern[str]:
         if start != -1:
             ranges.append((start, prev))
         safe_cls = "".join(f"\\u{a:04x}" if a == b else f"\\u{a:04x}-\\u{b:04x}" for a, b in ranges)
-        _UNSAFE_NON_ASCII_CACHE = re.compile(f"[^\\x00-\\x7f{safe_cls}]")
-    return _UNSAFE_NON_ASCII_CACHE
+        _unsafe_non_ascii_cache = re.compile(f"[^\\x00-\\x7f{safe_cls}]")
+    return _unsafe_non_ascii_cache
 
 # Per-tokenizer fast-path state: the resolved plan, absent when the tokenizer's shape is not reproduced, and the
 # ids its pieces resolved to. Weak, so a dropped tokenizer takes its cache with it.
@@ -188,7 +205,7 @@ def _ascii_projection(pattern: str) -> str | None:
     ASCII character is in would lose its own emptiness.
     """
     projected = []
-    index, in_class, negated = 0, False, False
+    index, in_class, negated, class_has_member = 0, False, False, False
     while index < len(pattern):
         character = pattern[index]
         if character == "\\":
@@ -206,17 +223,19 @@ def _ascii_projection(pattern: str) -> str | None:
                 return None
             else:
                 projected.append(pattern[index : index + 2])
+                if in_class:
+                    class_has_member = True
                 index += 2
                 continue
             contents = _class_contents(escape)
             if contents is None:
                 return None
             if in_class:
-                # An escape no ASCII character matches leaves a negated class as it was, and empties a positive one.
+                # Inside a union character class ``[A B]``, an escape matching no ASCII character contributes the empty
+                # set; only a positive class whose *entire* union is empty loses its meaning.
                 if contents:
                     projected.append(contents)
-                elif not negated:
-                    return None
+                    class_has_member = True
             elif contents:
                 projected.append(f"[{contents}]")
             else:
@@ -225,15 +244,21 @@ def _ascii_projection(pattern: str) -> str | None:
         if not in_class and character == "[":
             negated = pattern[index + 1 : index + 2] == "^"
             in_class = True
+            class_has_member = False
             projected.append(pattern[index : index + 2] if negated else character)
             index += 2 if negated else 1
             # A class reads a `]` first as one of its members, not as its end.
             if pattern[index : index + 1] == "]":
                 projected.append("]")
+                class_has_member = True
                 index += 1
             continue
         if in_class and character == "]":
-            in_class = negated = False
+            if not negated and not class_has_member:
+                return None
+            in_class = negated = class_has_member = False
+        elif in_class:
+            class_has_member = True
         projected.append(character)
         index += 1
     if in_class:

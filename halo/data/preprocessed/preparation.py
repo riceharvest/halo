@@ -137,12 +137,12 @@ def _resolve_baked_splits(dataset: Dataset | DatasetDict) -> tuple[Dataset | Non
     return dataset.get("train"), dataset[test_source] if test_source else None
 
 
-_FUSED_TEXT_STATE: dict[str, Any] = {}
+_fused_text_state: dict[str, Any] = {}
 
 
 def _fused_text_worker(task: tuple[int, int, int, str, str | None, int]) -> tuple[int, str, bool, int, int]:
     wid, start, end, prefix, direct_split_dir, num_shards = task
-    state = _FUSED_TEXT_STATE
+    state = _fused_text_state
     col = state["column"]
     tokenizer = state["tokenizer"]
     eos_id = state["eos_id"]
@@ -270,8 +270,8 @@ def _try_fused_text_tokenize_and_pack(
     num_shards = len(ranges)
     workers = min(num_proc, num_shards)
     tasks = [(w, start, end, prefix, direct_split_dir, num_shards) for w, (start, end) in enumerate(ranges)]
-    _FUSED_TEXT_STATE.clear()
-    _FUSED_TEXT_STATE.update(
+    _fused_text_state.clear()
+    _fused_text_state.update(
         {
             "column": col,
             "tokenizer": tokenizer,
@@ -312,7 +312,7 @@ def _try_fused_text_tokenize_and_pack(
             shutil.rmtree(direct_split_dir, ignore_errors=True)
         raise
     finally:
-        _FUSED_TEXT_STATE.clear()
+        _fused_text_state.clear()
         if direct_split_dir is None:
             for _, shm_path, _, _, _ in results:
                 if shm_path and os.path.exists(shm_path):
