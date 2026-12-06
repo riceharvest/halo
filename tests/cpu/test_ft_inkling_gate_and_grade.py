@@ -513,3 +513,6 @@ def test_an_offline_grade_reports_the_checks_it_ran():
     grade = grade_trajectory([{"role": "user", "content": "q"}], "answer", mode="offline")
     assert grade.mode == "offline_rubric"
     assert grade.to_dict()["policy_checks"]
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

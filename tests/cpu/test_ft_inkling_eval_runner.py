@@ -295,3 +295,6 @@ def test_main_rejects_an_unknown_task_id(capsys):
         main(["--only", "not-a-real-task-id"])
     assert exit_info.value.code == 2
     assert "not-a-real-task-id" in capsys.readouterr().err
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

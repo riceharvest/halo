@@ -138,3 +138,6 @@ def test_too_few_steps_is_an_error_not_a_guess():
 
     with pytest.raises(RuntimeError):
         clock.steady_seconds_per_step()
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

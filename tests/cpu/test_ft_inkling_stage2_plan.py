@@ -213,3 +213,6 @@ def test_a_decode_measurement_must_be_physical(bad):
 def test_prefill_cannot_exceed_the_wall_clock():
     with pytest.raises(ValueError):
         Decode(batch=2, new_tokens=8, wall_seconds=10.0, prefill_seconds=10.0)
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -165,3 +165,6 @@ def test_shaping_is_a_tenth_and_opt_out(task: dict):
     assert shaped.reward == 0.1
     assert pure.reward == 0.0
     assert pure.shaped is False
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

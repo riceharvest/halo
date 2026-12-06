@@ -163,3 +163,6 @@ def test_the_cli_gate_admits_a_bank_with_enough_live_groups(tmp_path):
 
     assert code == 0
     assert Path(out).read_text(encoding="utf-8").strip()
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

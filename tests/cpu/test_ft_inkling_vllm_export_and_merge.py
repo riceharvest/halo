@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 import safetensors.torch as st
 import torch
 from peft import LoraConfig, get_peft_model
@@ -115,3 +116,6 @@ def test_in_memory_merge_and_scrub_allows_fresh_stage2_adapter(tmp_path: Path) -
     x = torch.tensor([[1, 2, 3, 4]])
     out = stage2(input_ids=x, labels=x)
     assert torch.isfinite(out.loss)
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

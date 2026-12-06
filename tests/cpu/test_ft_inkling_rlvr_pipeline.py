@@ -119,3 +119,6 @@ def test_e2e_tiny_sft_then_grpo_trains(tmp_path):
     assert report["sft_loss"] < 1e6
     assert report["grpo_loss"] < 1e6
     assert report["sft_lora_grad_abs_sum"] > 0.0
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

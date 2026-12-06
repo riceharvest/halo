@@ -559,3 +559,7 @@ def test_the_teacher_ladder_probe_runs_before_bulk_generation_and_records_each_r
     assert all(measurement["cost_usd"] is None for measurement in probe["measurements"]), (
         "a dry run states no price it did not read"
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
