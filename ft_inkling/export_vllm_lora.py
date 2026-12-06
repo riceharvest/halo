@@ -35,12 +35,28 @@ def _lora_scale(cfg: dict) -> float:
     return alpha / math.sqrt(r) if cfg.get("use_rslora") else alpha / r
 
 
+def resolve_adapter_dir(path: Path) -> Path:
+    """Return ``path`` directly when it holds ``adapter_config.json``, else its latest ``checkpoint-*`` adapter."""
+    if not path.is_dir() or (path / "adapter_config.json").is_file():
+        return path
+    candidates: list[tuple[int, Path]] = []
+    for child in path.iterdir():
+        if child.is_dir() and child.name.startswith("checkpoint-") and (child / "adapter_config.json").is_file():
+            suffix = child.name.split("-", 1)[1]
+            if suffix.isdigit():
+                candidates.append((int(suffix), child))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else path
+
+
 def export_inkling2_vllm_lora(
     adapter_dir: Path,
     output_dir: Path,
     *,
     sft_lora: Path | None = None,
 ) -> Path:
+    adapter_dir = resolve_adapter_dir(adapter_dir)
+    if sft_lora is not None:
+        sft_lora = resolve_adapter_dir(sft_lora)
     output_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
     cfg["target_modules"] = list(_VLLM_TARGET_MODULES)

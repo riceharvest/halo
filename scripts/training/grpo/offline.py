@@ -2,6 +2,7 @@
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
 from functools import partial
+from pathlib import Path
 
 from peft import PeftModel
 
@@ -53,6 +54,32 @@ def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_e
         [("completions", completion) for completion in row["completions"]],
     )
     return row
+
+
+def _resolve_adapter_dir(path: str) -> str:
+    """Return ``path`` directly when it holds ``adapter_config.json``, else its latest ``checkpoint-*`` adapter."""
+    root = Path(path)
+    if not root.is_dir() or (root / "adapter_config.json").is_file():
+        return path
+    candidates: list[tuple[int, Path]] = []
+    for child in root.iterdir():
+        if child.is_dir() and child.name.startswith("checkpoint-") and (child / "adapter_config.json").is_file():
+            suffix = child.name.split("-", 1)[1]
+            if suffix.isdigit():
+                candidates.append((int(suffix), child))
+    return str(max(candidates, key=lambda item: item[0])[1]) if candidates else path
+
+
+def _merge_init_adapter(model, init_adapter_path: str):
+    """Merge a Stage-1 LoRA adapter into ``model`` in memory and clear instance PEFT markers."""
+    adapter_dir = _resolve_adapter_dir(init_adapter_path)
+    merged = PeftModel.from_pretrained(model, adapter_dir).merge_and_unload()
+    for attr in ("_hf_peft_config_loaded", "peft_config"):
+        if attr in merged.__dict__:
+            delattr(merged, attr)
+    if getattr(merged, "_hf_peft_config_loaded", False):
+        merged._hf_peft_config_loaded = False
+    return merged
 
 
 def _load_kl_reference(
@@ -126,10 +153,7 @@ def main():
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )
     if args.init_adapter_path:
-        model = PeftModel.from_pretrained(model, args.init_adapter_path).merge_and_unload()
-        for attr in ("_hf_peft_config_loaded", "peft_config"):
-            if hasattr(model, attr):
-                delattr(model, attr)
+        model = _merge_init_adapter(model, args.init_adapter_path)
 
     # Both budgets are truncation caps here, and either may be null ("no cap"), so the tokenizer is
     # pinned only when they jointly bound the sequence.

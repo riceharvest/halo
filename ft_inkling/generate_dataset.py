@@ -32,7 +32,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from ft_inkling.check_overlap import check_records_overlap, load_jsonl
 from ft_inkling.openrouter_decisions import (
@@ -207,10 +207,7 @@ def _call_chat_completion_with_retry(
     raise RuntimeError(f"{cfg.provider} call failed after {attempts} attempt(s): {last}") from last
 
 
-T = TypeVar("T")
-
-
-def parallel_map(
+def parallel_map[T](
     work: Callable[[int, Any], T],
     items: Sequence[Any],
     *,

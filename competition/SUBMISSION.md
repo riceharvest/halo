@@ -10,8 +10,8 @@
 
 ## What changed and why
 
-No file under `halo/` changes. This entry is a post-training one: it uses Halo's LoRA SFT on one B200 to
-make Inkling-2-Mini better at one job, and adds the pipeline around that job under `ft_inkling/`.
+This entry post-trains Inkling-2-Mini via Halo LoRA SFT + Offline GRPO (`ft_inkling/` plus a minimal
+`init_adapter_path` in-memory Stage-1 merge hook in `halo/configs/grpo_offline.py` and `scripts/training/grpo/offline.py`).
 
 - `ft_inkling/scrape_firecrawl.py` builds a train corpus and a held-out eval corpus from Firecrawl, with
   disjoint URLs, disjoint domains and a publication-date cutoff, so no eval source can reach training.

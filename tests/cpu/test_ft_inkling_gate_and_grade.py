@@ -284,7 +284,7 @@ def test_the_api_decides_keep_and_tier_in_one_request():
             }
         }
 
-    decision = decide_document({"title": "t", "markdown": "m"}, mode="api", post=fake_post)
+    decision = decide_document({"title": "t", "markdown": "m"}, mode="api", api_key="test-key", post=fake_post)
     assert decision.keep is True
     assert decision.signal_density == 2, "a 1.86 on a three-level scale is level 2"
     assert decision.tier == "frontier"
@@ -308,6 +308,7 @@ def test_a_document_the_api_calls_off_corpus_is_dropped():
     kept, report = gate_documents(
         [{"title": "Marketing", "markdown": "Buy our product.", "source_url": "https://example.com/x"}],
         mode="api",
+        api_key="test-key",
         post=fake_post,
     )
     assert kept == []
@@ -317,7 +318,7 @@ def test_a_document_the_api_calls_off_corpus_is_dropped():
 
 def test_an_unreadable_decisions_payload_raises_rather_than_reading_as_no_decision():
     with pytest.raises(DecisionFormatError, match="no per-question answers"):
-        filter_doc("some text", post=lambda *args: {"unexpected": 1})
+        filter_doc("some text", api_key="test-key", post=lambda *args: {"unexpected": 1})
 
 
 def test_the_router_falls_back_to_the_cheapest_rung_above_the_tier_it_answers():
@@ -331,6 +332,7 @@ def test_the_router_falls_back_to_the_cheapest_rung_above_the_tier_it_answers():
 def test_a_task_the_router_calls_not_worth_generating_gets_no_rung():
     route = route_teacher(
         "task",
+        api_key="test-key",
         post=lambda *args: {
             "answers": {
                 "teacher_tier": {"answer": "standard"},
