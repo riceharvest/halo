@@ -323,7 +323,7 @@ def _pieces_to_trust(text: str, plan: _PiecePlan) -> list[str] | None:
     pattern = plan.ascii if plan.ascii is not None and text.isascii() else plan.pattern
     pieces = pattern.findall(text)
     # A pattern that leaves characters unmatched loses them, as the pretokenizer's own split would keep them as pieces.
-    return pieces if sum(map(len, pieces)) == len(text) else None
+    return pieces if len("".join(pieces)) == len(text) else None
 
 
 def _concatenate_piece_ids(pieces: list[str], plan: _PiecePlan, cache: dict[str, list[int]]) -> list[int]:
@@ -362,7 +362,7 @@ def encode_text_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
     if plan is None:
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if backend is not None and texts and type(tokenizer).__call__ is PreTrainedTokenizerBase.__call__:
-            return [enc.ids for enc in backend.encode_batch(texts, add_special_tokens=False)]
+            return [enc.ids for enc in backend.encode_batch_fast(texts, add_special_tokens=False)]
         return [_tokenizer_ids(tokenizer, text) for text in texts]
     cache = state.pieces
     encoded = []
