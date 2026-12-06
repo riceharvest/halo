@@ -7,10 +7,15 @@ import logging
 import os
 import shutil
 import sys
+import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
+from datasets.table import InMemoryTable
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
@@ -20,11 +25,19 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.text_pieces import prewarm_vocab_pieces
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
+from halo.data.sources.paths import (
+    EVAL_SPLIT_NAMES,
+    METADATA_FILE,
+    data_file_builder,
+    parse_dataset_destination,
+    parse_dataset_source,
+    parse_s3_uri,
+)
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
@@ -34,6 +47,45 @@ logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+
+# Optional column projection communicated from ``run_dataset_preparation`` to ``load_input_dataset`` without changing
+# ``load_input_dataset``'s single-argument signature.
+_PROJECTED_COLUMNS: ContextVar[tuple[str, ...] | None] = ContextVar("_halo_projected_columns", default=None)
+
+
+def _declared_columns(config: PreprocessingConfig) -> tuple[str, ...] | None:
+    mode = getattr(config, "mode", None)
+    if mode is None:
+        return None
+    rendered = "text_field" if mode == "text" else "conversation_field"
+    seen: list[str] = []
+    for knob in (rendered, *TEMPLATE_COLUMN_KNOBS, "images_field"):
+        col = getattr(config, knob, None)
+        if col and col not in seen:
+            seen.append(col)
+    return tuple(seen) or None
+
+
+def _is_local_parquet(path: str) -> bool:
+    source_type, _bucket, key = parse_dataset_source(path)
+    return source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key)
+
+
+def _try_load_local_parquet(path: str, columns: tuple[str, ...] | None) -> DatasetDict | None:
+    """Read a local ``.parquet`` directly with PyArrow, avoiding HF ``datasets``'s full-file Arrow cache copy and
+    unused columns."""
+    source_type, _bucket, key = parse_dataset_source(path)
+    if source_type != "local" or data_file_builder(key) != "parquet" or not os.path.isfile(key):
+        return None
+    try:
+        available = set(pq.ParquetFile(key, memory_map=True).schema_arrow.names)
+        read_cols = list(columns) if (columns and all(c in available for c in columns)) else None
+        table = pq.read_table(key, columns=read_cols, use_threads=True, memory_map=True, pre_buffer=False)
+    except (OSError, pa.ArrowInvalid):
+        return None
+    st = os.stat(key)
+    fp = hashlib.md5(f"{os.path.abspath(key)}:{st.st_size}:{st.st_mtime_ns}:{read_cols}".encode()).hexdigest()[:16]
+    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fp)})
 
 
 @dataclass
@@ -111,7 +163,9 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = _try_load_local_parquet(args.input, _PROJECTED_COLUMNS.get())
+    if dataset is None:
+        dataset = load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -344,8 +398,37 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        if not config.is_vlm and _is_local_parquet(args.input):
+            tok_box: list = []
+            tok_err: list[BaseException] = []
+
+            def _load_and_prewarm() -> None:
+                try:
+                    tok = load_tokenizer(config)
+                    if getattr(config, "mode", None) == "text" and getattr(config, "pack_sequences", False):
+                        prewarm_vocab_pieces(tok, max_entries=65536)
+                    tok_box.append(tok)
+                except BaseException as exc:
+                    tok_err.append(exc)
+
+            tok_thread = threading.Thread(target=_load_and_prewarm, daemon=True)
+            tok_thread.start()
+            col_token = _PROJECTED_COLUMNS.set(_declared_columns(config))
+            try:
+                dataset = load_input_dataset(args)
+            finally:
+                _PROJECTED_COLUMNS.reset(col_token)
+                tok_thread.join()
+            if tok_err:
+                raise tok_err[0]
+            tokenizer_or_processor = tok_box[0]
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            col_token = _PROJECTED_COLUMNS.set(_declared_columns(config))
+            try:
+                dataset = load_input_dataset(args)
+            finally:
+                _PROJECTED_COLUMNS.reset(col_token)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

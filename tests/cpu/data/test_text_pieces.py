@@ -14,9 +14,13 @@ from halo.data.pipeline.text_pieces import (
     _byte_level_tables,
     _class_contents,
     _concatenate_piece_ids,
+    _hybrid_split,
     _piece_states,
     _pieces_to_trust,
     encode_text_documents,
+    encode_text_documents_arrow,
+    prewarm_text_pieces,
+    prewarm_vocab_pieces,
 )
 from halo.data.pipeline.text_rows import build_text_batch_processor
 
@@ -335,6 +339,68 @@ def test_the_projection_replaces_classes_inside_and_outside_a_class():
     assert _ascii_projection(r"[]\p{L}]") == "[]A-Za-z]"
     assert _ascii_projection(r"a\\b") == r"a\\b"
     assert _ascii_projection(r"\x41\.") == "\\x41\\."
+
+
+def test_hybrid_split_matches_unicode_regex_on_mixed_ascii_and_unicode():
+    plan = _resolved_plan(_fast_tokenizer())
+    assert plan.ascii is not None
+    docs = [
+        "Before \u2014 after " + ("the quick brown fox jumps over the lazy dog. " * 4) + "\u201cquoted\u201d\nNext line.",
+        "\u00e9clair " + ("plain ascii words 12345 " * 5) + "caf\u00e9",
+        "   \r\n" + ("hello world! " * 5) + "na\u00efve\u00a0space  " + ("end of doc. " * 4),
+        "she\u2019s don't " + ("more ascii text here, " * 5) + "\u4f60\u597dworld",
+        "\U0001f600" + ("a" * 80) + "\U0001f600",
+    ]
+    for doc in docs:
+        assert _hybrid_split(doc, plan.ascii.findall, plan.pattern.findall) == plan.pattern.findall(doc), repr(doc)
+
+
+@pytest.mark.parametrize("with_eos", [False, True])
+def test_encode_text_documents_arrow_matches_encode_text_documents(with_eos):
+    tokenizer = _fast_tokenizer()
+    texts = [
+        "Hello, world!",
+        "Before \u2014 after " + ("hello world " * 8) + "\u201cquoted\u201d",
+        "a document <eos> in the middle",
+        "cafe\u0301 au lait",
+        "",
+        "hello world",
+    ]
+    prewarm_text_pieces(tokenizer, texts[:2])
+    eos_id = tokenizer.eos_token_id if with_eos else None
+    arr, kept = encode_text_documents_arrow(tokenizer, [t for t in texts if t], eos_id=eos_id)
+    expected = [
+        ids + ([eos_id] if eos_id is not None else [])
+        for ids in _reference(tokenizer, [t for t in texts if t])
+        if (eos_id is not None or len(ids) > 0)
+    ]
+    assert kept == len(expected)
+    assert arr.to_pylist() == expected
+
+
+def test_encode_text_documents_arrow_slow_tokenizer_fallback():
+    tokenizer = _SlowTokenizer()
+    arr, kept = encode_text_documents_arrow(tokenizer, ["two words", "one"], eos_id=999)
+    assert kept == 2
+    assert arr.to_pylist() == [[103, 105, 999], [103, 999]]
+
+
+def test_ascii_punct_and_prewarm_vocab_pieces_match_reference():
+    tokenizer = _fast_tokenizer()
+    prewarm_vocab_pieces(tokenizer, max_entries=65536)
+    state = _piece_states[tokenizer]
+    assert state.plan is not None
+    assert state.plan.ascii_punct is not None
+    assert state.piece_bytes
+    docs = [
+        "It\u2019s a \u201cquoted\u201d em\u2014dash and en\u2013dash at 100\u00b0C \u2022 \u20ac50.",
+        "Hello, world! Plain ASCII + ellipsis\u2026 done.",
+    ]
+    for doc in docs:
+        assert state.plan.ascii_punct.findall(doc) == state.plan.pattern.findall(doc)
+    arr, kept = encode_text_documents_arrow(tokenizer, docs, eos_id=tokenizer.eos_token_id)
+    assert kept == 2
+    assert arr.to_pylist() == [ids + [tokenizer.eos_token_id] for ids in _reference(tokenizer, docs)]
 
 
 if __name__ == "__main__":

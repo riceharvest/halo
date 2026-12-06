@@ -1,16 +1,17 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import multiprocessing as mp
 import os
+import shutil
 import uuid
-from array import array
 from dataclasses import asdict
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, load_from_disk
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import (
@@ -19,7 +20,7 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_pack,
     resolve_map_num_proc,
 )
-from halo.data.pipeline.text_pieces import encode_text_documents
+from halo.data.pipeline.text_pieces import encode_text_documents_arrow, prewarm_vocab_pieces
 from halo.data.pipeline.text_rows import PACKED_TEXT_FEATURES
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
@@ -139,13 +140,12 @@ def _resolve_baked_splits(dataset: Dataset | DatasetDict) -> tuple[Dataset | Non
 _FUSED_TEXT_STATE: dict[str, Any] = {}
 
 
-def _fused_text_worker(task: tuple[int, int, int, str]) -> tuple[str, bool, int]:
-    wid, start, end, prefix = task
+def _fused_text_worker(task: tuple[int, int, int, str, str | None, int]) -> tuple[int, str, bool, int, int]:
+    wid, start, end, prefix, direct_split_dir, num_shards = task
     state = _FUSED_TEXT_STATE
     col = state["column"]
     tokenizer = state["tokenizer"]
     eos_id = state["eos_id"]
-    add_eos = state["add_eos"]
     max_length = state["max_length"]
     packer = state["packer"]
     schema = state["schema"]
@@ -157,41 +157,54 @@ def _fused_text_worker(task: tuple[int, int, int, str]) -> tuple[str, bool, int]
     for off in range(0, len(texts), _PACK_BATCH_ROWS):
         batch = texts[off : off + _PACK_BATCH_ROWS]
         docs = [t for t in batch if isinstance(t, str) and t]
-        encoded = encode_text_documents(tokenizer, docs)
-        offsets = array("i", [0])
-        values = array("i")
-        pos = 0
-        for ids in encoded:
-            n = len(ids)
-            if add_eos:
-                values.extend(ids)
-                values.append(eos_id)
-                pos += n + 1
-                offsets.append(pos)
-            elif n > 0:
-                values.extend(ids)
-                pos += n
-                offsets.append(pos)
-        kept_batch = len(offsets) - 1
+        ids_arr, kept_batch = encode_text_documents_arrow(tokenizer, docs, eos_id=eos_id)
         kept_total += kept_batch
         if kept_batch != len(batch):
             had_drops = True
             tables.clear()
         elif not had_drops and kept_batch:
-            ids_arr = pa.ListArray.from_arrays(pa.array(offsets, type=pa.int32()), pa.array(values, type=pa.int32()))
             tok_tbl = pa.Table.from_arrays([ids_arr], schema=schema)
             tables.append(packer(tok_tbl, max_length))
     if had_drops:
-        return "", True, kept_total
+        return wid, "", True, kept_total, 0
     out_tbl = (
         pa.concat_tables(tables)
         if tables
-        else pa.Table.from_arrays([pa.array([], type=pa.list_(pa.int32()))], schema=schema)
+        else pa.Table.from_arrays(
+            [pa.array([], type=pa.list_(pa.int32())), pa.array([], type=pa.list_(pa.int32()))],
+            names=["input_ids", "seq_lengths"],
+        )
     )
+    if direct_split_dir is not None:
+        filename = f"data-{wid:05d}-of-{num_shards:05d}.arrow"
+        out_path = os.path.join(direct_split_dir, filename)
+        with pa.OSFile(out_path, "wb") as sink, ipc.new_stream(sink, out_tbl.schema) as writer:
+            writer.write_table(out_tbl)
+        return wid, out_path, False, kept_total, len(out_tbl)
     shm_path = f"/dev/shm/{prefix}_{wid}.arrow"
     with pa.OSFile(shm_path, "wb") as sink, ipc.new_file(sink, out_tbl.schema) as writer:
         writer.write_table(out_tbl)
-    return shm_path, had_drops, kept_total
+    return wid, shm_path, False, kept_total, len(out_tbl)
+
+
+def _write_hf_split_sidecars(split_dir: str, shard_files: list[str]) -> Dataset:
+    """Write ``dataset_info.json`` and ``state.json`` alongside parallel-written Arrow IPC stream shards."""
+    with pa.memory_map(shard_files[0], "r") as mm, ipc.open_stream(mm) as reader:
+        sample_schema = reader.schema
+    empty = pa.Table.from_arrays([pa.array([], type=f.type) for f in sample_schema], schema=sample_schema)
+    Dataset(empty).info.write_to_directory(split_dir)
+    state = {
+        "_data_files": [{"filename": os.path.basename(p)} for p in shard_files],
+        "_fingerprint": uuid.uuid4().hex[:16],
+        "_format_columns": None,
+        "_format_kwargs": {},
+        "_format_type": None,
+        "_output_all_columns": False,
+        "_split": None,
+    }
+    with open(os.path.join(split_dir, "state.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    return load_from_disk(split_dir)
 
 
 def _try_fused_text_tokenize_and_pack(
@@ -199,7 +212,9 @@ def _try_fused_text_tokenize_and_pack(
     tokenizer: Any,
     config: PreprocessingConfig,
     split: str,
-) -> Dataset | None:
+    *,
+    direct_output_dir: str | None = None,
+) -> tuple[Dataset | None, bool]:
     num_proc = resolve_map_num_proc(config.num_proc)
     if (
         config.is_vlm
@@ -211,43 +226,66 @@ def _try_fused_text_tokenize_and_pack(
         or len(split_data) == 0
         or get_global_world_size() > 1
         or getattr(split_data, "_indices", None) is not None
-        or not os.path.isdir("/dev/shm")
+        or (direct_output_dir is None and not os.path.isdir("/dev/shm"))
         or "fork" not in mp.get_all_start_methods()
     ):
-        return None
+        return None, False
     table = split_data.data.table
     if config.text_field not in table.column_names:
-        return None
-    eos_id = tokenizer.eos_token_id
-    add_eos = config.append_eos and eos_id is not None
-    encode_text_documents(tokenizer, [])
-    packer = _TRL_PACKERS[config.packing_strategy]
+        return None, False
+    eos_id = tokenizer.eos_token_id if config.append_eos else None
+    col = table.column(config.text_field)
     n = len(table)
+    # Resolve the tokenizer's piece plan once before fork() without bloating the parent heap.
+    prewarm_vocab_pieces(tokenizer, max_entries=65536)
+    packer = _TRL_PACKERS[config.packing_strategy]
     num_batches = (n + _PACK_BATCH_ROWS - 1) // _PACK_BATCH_ROWS
-    batches_per_worker = max(1, (num_batches + num_proc - 1) // num_proc)
+    # Schedule larger chunks first and 1-batch tail chunks last (LPT) so dynamic dispatch balances all workers
+    # down to the granularity of a single 1,000-row packing batch.
+    ranges: list[tuple[int, int]] = []
+    if num_batches >= num_proc * 4:
+        big_chunks = num_proc * 2
+        big_batches = 2
+        batch_cursor = 0
+        for _ in range(big_chunks):
+            if batch_cursor + big_batches > num_batches:
+                break
+            ranges.append((batch_cursor * _PACK_BATCH_ROWS, min(n, (batch_cursor + big_batches) * _PACK_BATCH_ROWS)))
+            batch_cursor += big_batches
+        while batch_cursor < num_batches:
+            ranges.append((batch_cursor * _PACK_BATCH_ROWS, min(n, (batch_cursor + 1) * _PACK_BATCH_ROWS)))
+            batch_cursor += 1
+    else:
+        num_chunks = min(num_proc, num_batches)
+        base_b, extra_b = divmod(num_batches, num_chunks)
+        batch_cursor = 0
+        for c in range(num_chunks):
+            count = base_b + (1 if c < extra_b else 0)
+            ranges.append((batch_cursor * _PACK_BATCH_ROWS, min(n, (batch_cursor + count) * _PACK_BATCH_ROWS)))
+            batch_cursor += count
     prefix = f"halo_fused_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    tasks = [
-        (w, w * batches_per_worker * _PACK_BATCH_ROWS, min(n, (w + 1) * batches_per_worker * _PACK_BATCH_ROWS), prefix)
-        for w in range(num_proc)
-        if w * batches_per_worker * _PACK_BATCH_ROWS < n
-    ]
+    direct_split_dir = os.path.join(direct_output_dir, split) if direct_output_dir is not None else None
+    if direct_split_dir is not None:
+        os.makedirs(direct_split_dir, exist_ok=True)
+    num_shards = len(ranges)
+    workers = min(num_proc, num_shards)
+    tasks = [(w, start, end, prefix, direct_split_dir, num_shards) for w, (start, end) in enumerate(ranges)]
     _FUSED_TEXT_STATE.clear()
     _FUSED_TEXT_STATE.update(
         {
-            "column": table.column(config.text_field),
+            "column": col,
             "tokenizer": tokenizer,
             "eos_id": eos_id,
-            "add_eos": add_eos,
             "max_length": config.max_length,
             "packer": packer,
             "schema": PACKED_TEXT_FEATURES.arrow_schema,
         }
     )
-    results: list[tuple[str, bool, int]] = []
+    results: list[tuple[int, str, bool, int, int]] = []
     try:
-        with mp.get_context("fork").Pool(len(tasks)) as pool:
-            results = pool.map(_fused_text_worker, tasks)
-        kept_total = sum(r[2] for r in results)
+        with mp.get_context("fork").Pool(workers) as pool:
+            results = sorted(pool.imap_unordered(_fused_text_worker, tasks, chunksize=1), key=lambda r: r[0])
+        kept_total = sum(r[3] for r in results)
         _report_dropped_rows(
             n,
             kept_total,
@@ -260,15 +298,25 @@ def _try_fused_text_tokenize_and_pack(
             ),
             context=f"tokenization of '{split}' (rows over max_length={config.max_length})",
         )
-        if any(had_drops for _, had_drops, _ in results):
-            return None
-        tables = [ipc.open_file(pa.memory_map(shm_path, "r")).read_all() for shm_path, _, _ in results]
-        return Dataset(pa.concat_tables(tables))
+        if any(had_drops for _, _, had_drops, _, _ in results):
+            if direct_split_dir is not None and os.path.isdir(direct_split_dir):
+                shutil.rmtree(direct_split_dir, ignore_errors=True)
+            return None, False
+        if direct_split_dir is not None:
+            shard_files = [path for _, path, _, _, _ in results]
+            return _write_hf_split_sidecars(direct_split_dir, shard_files), True
+        tables = [ipc.open_file(pa.memory_map(shm_path, "r")).read_all() for _, shm_path, _, _, _ in results]
+        return Dataset(pa.concat_tables(tables)), False
+    except BaseException:
+        if direct_split_dir is not None and os.path.isdir(direct_split_dir):
+            shutil.rmtree(direct_split_dir, ignore_errors=True)
+        raise
     finally:
         _FUSED_TEXT_STATE.clear()
-        for shm_path, _, _ in results:
-            if shm_path and os.path.exists(shm_path):
-                os.unlink(shm_path)
+        if direct_split_dir is None:
+            for _, shm_path, _, _, _ in results:
+                if shm_path and os.path.exists(shm_path):
+                    os.unlink(shm_path)
 
 
 def _tokenize_splits(
@@ -276,15 +324,22 @@ def _tokenize_splits(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
-) -> dict[str, Dataset]:
+    *,
+    direct_output_dir: str | None = None,
+) -> tuple[dict[str, Dataset], set[str]]:
     tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
-    tokenized = {}
+    tokenized: dict[str, Dataset] = {}
+    direct_saved: set[str] = set()
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        fused = _try_fused_text_tokenize_and_pack(split_data, tokenizer_or_processor, config, split)
+        fused, wrote_direct = _try_fused_text_tokenize_and_pack(
+            split_data, tokenizer_or_processor, config, split, direct_output_dir=direct_output_dir
+        )
         if fused is not None:
             tokenized[split] = fused
+            if wrote_direct:
+                direct_saved.add(split)
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
@@ -296,7 +351,7 @@ def _tokenize_splits(
                 num_proc=resolve_map_num_proc(config.num_proc),
             )
         tokenized[split] = rows
-    return tokenized
+    return tokenized, direct_saved
 
 
 def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig) -> bool:
@@ -318,7 +373,12 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
 
 
 def _write_artifact(
-    splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
+    splits: dict[str, Dataset],
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
+    *,
+    direct_saved: set[str] | None = None,
 ) -> dict[str, ShardIndex] | None:
     """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices."""
     os.makedirs(output_dir, exist_ok=True)
@@ -331,6 +391,12 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
+    elif direct_saved:
+        for split, ds in splits.items():
+            if split not in direct_saved:
+                ds.save_to_disk(os.path.join(output_dir, split))
+        with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as f:
+            json.dump({"splits": list(splits)}, f)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
         DatasetDict(splits).save_to_disk(output_dir)
@@ -365,7 +431,10 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    direct_out = output_dir if (output_dir is not None and config.num_shards <= 1) else None
+    tokenized, direct_saved = _tokenize_splits(
+        splits, tokenizer_or_processor, config, eos_token_ids, direct_output_dir=direct_out
+    )
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),
@@ -390,7 +459,7 @@ def preprocess_dataset(
     )
     result = {**tokenized, "metadata": metadata}
     if output_dir is not None:
-        shard_indices = _write_artifact(tokenized, metadata, config, output_dir)
+        shard_indices = _write_artifact(tokenized, metadata, config, output_dir, direct_saved=direct_saved)
         if shard_indices is not None:
             result["shard_indices"] = shard_indices
     return result
