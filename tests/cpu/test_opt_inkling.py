@@ -9,9 +9,11 @@ import torch.nn.functional as F
 
 from halo.kernels.inkling2_fused import (
     fused_block_attn_residual,
+    fused_block_attn_residual_pair,
     fused_dual_rms_norm_cat,
     fused_dynamic_short_conv,
     fused_message_gate_mix,
+    fused_sigmoid_topk_router,
     fused_static_short_conv,
 )
 
@@ -402,8 +404,6 @@ def test_muse_glimmer_mlp_fused_with_wrapped_lora_like_projections() -> None:
 
 
 def test_fused_sigmoid_topk_router_cpu_fallback() -> None:
-    from halo.kernels.inkling2_fused import fused_sigmoid_topk_router
-
     logits = torch.randn(16, 128, dtype=torch.float32, requires_grad=True)
     bias = torch.randn(128, dtype=torch.float32) * 0.1
     w, idx = fused_sigmoid_topk_router(logits, bias, 8, 8.0)
@@ -414,8 +414,6 @@ def test_fused_sigmoid_topk_router_cpu_fallback() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fused_sigmoid_topk_router_cuda_parity() -> None:
-    from halo.kernels.inkling2_fused import fused_sigmoid_topk_router
-
     torch.manual_seed(0)
     l_ref = torch.randn(65, 384, device="cuda", dtype=torch.float32, requires_grad=True)
     l_got = l_ref.detach().clone().requires_grad_(True)
@@ -445,8 +443,6 @@ def test_fused_sigmoid_topk_router_cuda_parity() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fused_block_attn_residual_pair_cuda_parity() -> None:
-    from halo.kernels.inkling2_fused import fused_block_attn_residual, fused_block_attn_residual_pair
-
     torch.manual_seed(0)
     b1 = torch.randn(1, 64, 4, 2304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     p1 = torch.randn(1, 64, 2304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -462,3 +458,29 @@ def test_fused_block_attn_residual_pair_cuda_parity() -> None:
     assert (b1.grad - b2.grad).abs().max().item() < 1e-3
     assert (p1.grad - p2.grad).abs().max().item() < 1e-3
     assert (q1.grad - q2.grad).abs().max().item() < 1e-2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("b_dtype", "p_dtype"),
+    [(torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)],
+)
+def test_fused_block_attn_residual_pair_mixed_dtype_cuda_parity(b_dtype, p_dtype) -> None:
+    """Inkling-2 passes mixed-dtype (block_states, partial_block_states) pairs on every layer."""
+    torch.manual_seed(0)
+    b1 = torch.randn(1, 32, 4, 256, device="cuda", dtype=b_dtype, requires_grad=True)
+    p1 = torch.randn(1, 32, 256, device="cuda", dtype=p_dtype, requires_grad=True)
+    q1 = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    b2, p2, q2 = (t.detach().clone().requires_grad_(True) for t in (b1, p1, q1))
+    dy = torch.randn(1, 32, 3, 256, device="cuda", dtype=torch.float32)
+
+    y_ref = fused_block_attn_residual(torch.cat([b1.float(), p1.float().unsqueeze(-2)], dim=-2), q1, 1e-6)
+    y_got = fused_block_attn_residual_pair(b2, p2, q2, 1e-6)
+    assert (y_ref - y_got).abs().max().item() < 1e-4
+    y_ref.backward(dy)
+    y_got.backward(dy)
+    assert b2.grad.dtype == b_dtype
+    assert p2.grad.dtype == p_dtype
+    assert (b1.grad.float() - b2.grad.float()).abs().max().item() < 5e-3
+    assert (p1.grad.float() - p2.grad.float()).abs().max().item() < 5e-3
+    assert (q1.grad.float() - q2.grad.float()).abs().max().item() < 2e-2

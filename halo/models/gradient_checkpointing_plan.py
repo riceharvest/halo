@@ -62,14 +62,13 @@ class PlanContext:
     multimodal_rows: bool
     ep_group_size: int
     layer_passes: tuple[int, ...] = ()
+    looped_layers: bool = False
     ledger: bool = False
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
-    @property
-    def looped_layers(self) -> bool:
-        """Inkling-2-Mini loops layers 6-17 three times: a layer that runs more than once per forward keeps one
-        activation set per pass, so a policy prices the calls it makes and not the layer."""
-        return any(count > 1 for count in self.layer_passes)
+    def __post_init__(self) -> None:
+        if any(count > 1 for count in self.layer_passes) and not self.looped_layers:
+            object.__setattr__(self, "looped_layers", True)
 
     @property
     def total_passes(self) -> int:

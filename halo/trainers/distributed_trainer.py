@@ -6,8 +6,6 @@ from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
-from transformers import Trainer
-from trl import SFTTrainer
 
 from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
@@ -111,15 +109,6 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
-
-# The scalar a captured microstep divides its loss by. HF hands the step a 0-dim device tensor, so the divisor is a
-# static buffer the graph reads rather than a host constant baked into the recorded kernels.
-MICROSTEP_ITEM_COUNT_KEY = "num_items_in_batch"
-
-# The base steps a capture may record: transformers' own, and TRL's SFT wrapper around it, which opens an activation
-# offload context and delegates. Any other override between this mixin and Trainer records work this engine never
-# verified.
-_RECORDABLE_BASE_STEPS = (Trainer.training_step, SFTTrainer.training_step)
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:

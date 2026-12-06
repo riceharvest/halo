@@ -215,8 +215,10 @@ def _bar_fwd_scores_kernel(
     n, k = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask, nk = cols < H, n * K + k
-    ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
-    x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+    if k == K_prev:
+        x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
     tl.store(rstd_ptr + nk, rstd)
     x_hat = x * rstd
@@ -235,8 +237,10 @@ def _bar_fwd_out_kernel(
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for k in range(0, K):
         nk = n * K + k
-        ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
-        x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+        if k == K_prev:
+            x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+        else:
+            x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (tl.load(w_ptr + nk * Q + q) * tl.load(rstd_ptr + nk)) * x
     tl.store(out_ptr + (n * Q + q) * H + cols, acc, mask=mask)
 
@@ -248,8 +252,10 @@ def _bar_bwd_dw_kernel(
     n, k = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask, nk = cols < H, n * K + k
-    ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
-    x_hat = tl.load(ptr, mask=mask, other=0.0).to(tl.float32) * tl.load(rstd_ptr + nk)
+    if k == K_prev:
+        x_hat = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32) * tl.load(rstd_ptr + nk)
+    else:
+        x_hat = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32) * tl.load(rstd_ptr + nk)
     for q in range(0, Q):
         g = tl.load(dout_ptr + (n * Q + q) * H + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(dw_ptr + nk * Q + q, tl.sum(g * x_hat, axis=0))
@@ -276,17 +282,21 @@ def _bar_bwd_dx_kernel(
     n, k = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask, nk = cols < H, n * K + k
-    ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
     rstd = tl.load(rstd_ptr + nk)
-    x_hat = tl.load(ptr, mask=mask, other=0.0).to(tl.float32) * rstd
+    if k == K_prev:
+        x_hat = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32) * rstd
+    else:
+        x_hat = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32) * rstd
     g_xhat = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for q in range(0, Q):
         g = tl.load(dout_ptr + (n * Q + q) * H + cols, mask=mask, other=0.0).to(tl.float32)
         qv = tl.load(q_ptr + q * H + cols, mask=mask, other=0.0).to(tl.float32)
         g_xhat += tl.load(w_ptr + nk * Q + q) * g + tl.load(ds_ptr + nk * Q + q) * qv
     dx = rstd * (g_xhat - x_hat * (tl.sum(g_xhat * x_hat, axis=0) / H))
-    dst = dp_ptr + n * H + cols if k == K_prev else db_ptr + (n * K_prev + k) * H + cols
-    tl.store(dst, dx.to(dst.dtype.element_ty), mask=mask)
+    if k == K_prev:
+        tl.store(dp_ptr + n * H + cols, dx.to(dp_ptr.dtype.element_ty), mask=mask)
+    else:
+        tl.store(db_ptr + (n * K_prev + k) * H + cols, dx.to(db_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "K", "K_prev", "Q", "n_splits"])
@@ -302,8 +312,10 @@ def _bar_bwd_dq_partial_kernel(
     for nk in range(start, end):
         n = nk // K
         k = nk - n * K
-        ptr = p_ptr + n * H + cols if k == K_prev else b_ptr + (n * K_prev + k) * H + cols
-        x = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+        if k == K_prev:
+            x = tl.load(p_ptr + n * H + cols, mask=mask, other=0.0).to(tl.float32)
+        else:
+            x = tl.load(b_ptr + (n * K_prev + k) * H + cols, mask=mask, other=0.0).to(tl.float32)
         acc += (tl.load(ds_ptr + nk * Q + q) * tl.load(rstd_ptr + nk)) * x
     tl.store(partial_ptr + (split * Q + q) * H + cols, acc, mask=mask)
 

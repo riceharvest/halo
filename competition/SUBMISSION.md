@@ -15,8 +15,8 @@
 `opt-inkling` accelerates Halo's SFT step time on Hopper (H200) across Inkling-2-Mini (and generalizes to Muse Glimmer and gpt-oss-20b) with 0% file overlap against `opt-hf`:
 1. **FA3 `out_adj` backward bridge + `int64` pointer offsets (`inkling2_relative_flex.py`):** Eliminates flex-attention backward recompilations and prevents `int32` index overflow on long-context batches.
 2. **Fused Triton short-convs & `softcapped_silu` (`inkling2_fused.py`, `fused_glu.py`):** Fuses causal dynamic/static short convolutions and Inkling-2's softcapped SwiGLU activation (`±500` FP64 saturation verified).
-3. **`batch_tokens` (`B * S >= 24576`) recompute ledger (`recompute_ledger.py`, `distributed_trainer.py`, `gradient_checkpointing_plan.py`):** Leaves short/medium shapes unthrottled while selectively checkpointing at `>= 24,576` batch tokens so `32k×1` fits cleanly where the base commit OOMs.
-4. **Hopper `AdamWBF16` multi-tensor launch (`adamw_bf16.py`) & `muse_glimmer` centered RMSNorm (`muse_glimmer.py`):** Verified cross-model on `muse-glimmer-30b-sft-lora-1gpu` (`1.259x`) and `gpt-oss-20b-sft-ep2` (`1.020x`).
+3. **VRAM-fraction selective recompute ledger (`gradient_checkpointing_plan.py`, `distributed_trainer.py`):** Dynamically retains high-FLOP/byte segments under a per-device VRAM budget while auto-capping layer count so long-context shapes (`32k×1`) fit cleanly where base OOMs.
+4. **Fused sigmoid top-k router & zero-cat AttnRes (`inkling2_fused.py`, `inkling2.py`), Hopper `AdamWBF16` multi-tensor launch (`adamw_bf16.py`), and `muse_glimmer` centered RMSNorm (`muse_glimmer.py`):** Verified cross-model on `muse-glimmer-30b-sft-lora-1gpu` (`1.259x`) and `gpt-oss-20b-sft-ep2` (`1.020x`).
 
 ## Result
 
@@ -39,7 +39,11 @@ Measured inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on Brev H200 SXM 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base b33183caa566f75af85d7d9d71b53f28ac91bd47 --repeats 3 --points 1024x1,1024xmax,2048x1,2048xmax,4096x1,4096xmax,8192x1,8192xmax,16384x1,16384xmax,32768x1,32768xmax
+# Single-point reproduction (run.command):
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
+
+# Full 12-point base-vs-head comparison:
+python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base b33183caa566f75af85d7d9d71b53f28ac91bd47 --repeats 3
 ```
 
 Runs on 1× H200 (or sharded across GPUs 0–5 on 8× H200 in ~15 minutes).
