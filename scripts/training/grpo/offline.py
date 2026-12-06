@@ -127,6 +127,9 @@ def main():
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(model, args.init_adapter_path).merge_and_unload()
+        for attr in ("_hf_peft_config_loaded", "peft_config"):
+            if hasattr(model, attr):
+                delattr(model, attr)
 
     # Both budgets are truncation caps here, and either may be null ("no cap"), so the tokenizer is
     # pinned only when they jointly bound the sequence.
