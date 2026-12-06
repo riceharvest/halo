@@ -39,7 +39,7 @@ Measured inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on Brev H200 SXM 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base 2e91de0e3aab1387d608845ecc3ec119c7924775 --repeats 3 --points 1024x1,1024xmax,2048x1,2048xmax,4096x1,4096xmax,8192x1,8192xmax,16384x1,16384xmax,32768x1,32768xmax
+python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base b33183caa566f75af85d7d9d71b53f28ac91bd47 --repeats 3 --points 1024x1,1024xmax,2048x1,2048xmax,4096x1,4096xmax,8192x1,8192xmax,16384x1,16384xmax,32768x1,32768xmax
 ```
 
 Runs on 1× H200 (or sharded across GPUs 0–5 on 8× H200 in ~15 minutes).
