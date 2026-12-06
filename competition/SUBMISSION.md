@@ -6,7 +6,7 @@
 - Model: `thinkingmachines/Inkling-2-Mini`
 - Best-use tracks: modal, baseten, nebius, firecrawl, openrouter, lovable, white-circle
 - Team lead: @riceharvest
-- Branch of the public fork that holds the final code: `work`
+- Branch of the public fork that holds the final code: `ft-inkling`
 
 ## What changed and why
 
