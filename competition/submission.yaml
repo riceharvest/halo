@@ -72,7 +72,7 @@ finetune:
   checkpoint: ""
   recipe: "ft_inkling/configs/grpo_v5_wc_h200.yaml"
   command: "python scripts/training/sft.py ft_inkling/configs/sft_v4_h200.yaml --report_to=none && python scripts/training/grpo/offline.py ft_inkling/configs/grpo_v5_wc_h200.yaml --report_to=none"
-  dataset: "https://huggingface.co/datasets/darioooooo0o/halo-ft-inkling-systems-sft"
+  dataset: "https://huggingface.co/datasets/dario000000/ft-inkling-v3-data"
   dataset_code: "ft_inkling/generate_dataset.py"
   generated_with:
     - "nebius: Qwen/Qwen3-235B-A22B-Instruct-2507"
