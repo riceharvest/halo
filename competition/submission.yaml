@@ -92,10 +92,10 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories: ["https://huggingface.co/datasets/darioooooo0o/halo-agent-trajectories"]
 builds_on: []
-writeup: ""
+writeup: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
 artifacts:
   - "competition/artifacts/ft_eval_v4/base.json"
   - "competition/artifacts/ft_eval_v4/stage1.json"
