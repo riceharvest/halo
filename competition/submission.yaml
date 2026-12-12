@@ -86,7 +86,7 @@ finetune:
 # ------------------------------------------------------------------------------------------------------------
 partner:
   used: "White Circle (4 custom anti-reward-hacking policies in env 7138525b gating Offline GRPO rewards R = r_task * r_wc), Nebius Token Factory (Qwen3-235B synthetic task/solution generation & Brev H200 training/eval), Modal (initial H200 prototyping & sandboxed execution sweeps), Firecrawl (disjoint technical documentation scraping for corpus construction), OpenRouter (Decisions quality gate & secondary teacher generation), Lovable (interactive technical explorer & trajectory comparison showcase)."
-  url: ""
+  url: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
