@@ -97,7 +97,7 @@ result:
   value: 34.1       # the same WITH it
   repeats: 5     # how many times you measured each side. At least 3.
   seed: 1234
-  conditions: "one B200, a scaled Muse Glimmer in the release layout (16 text layers, hidden 4096, 202k vocabulary, final_logit_softcapping=20.0), batch 1, bf16, SDPA, full gradient checkpointing on both arms, mean of 5 timed steps after 3 warm-up steps, model seed 42; the baseline arm materializes the full [B*S, vocab] logits plane, which is all base_commit can do for a softcapped model; the worst loss delta between the two arms over the measured points is 1.53e-05"    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "one B200, a scaled Muse Glimmer in the release layout (16 text layers, hidden 4096, 202k vocabulary, final_logit_softcapping=20.0), batch 1, bf16, SDPA, full gradient checkpointing on both arms, mean of 5 timed steps after 3 warm-up steps, model seed 42; the baseline arm materializes the full [B*S, vocab] logits plane, which is all base_commit can do for a softcapped model; the worst loss delta between the two arms over the measured points is 1.53e-05 The recorded sweep covers 8k, 16k and 32k at batch 1 only: the 1k, 2k and 4k sequence lengths and the largest-batch points are not measured, and no number here stands in for them."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
