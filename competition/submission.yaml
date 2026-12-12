@@ -108,8 +108,8 @@ optimization:
   category: "weight-sync"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
+  dataset: "none: the benchmark reads no dataset, it builds a synthetic Mistral-Small-4-shaped FP8 checkpoint in a temporary directory, loads it twice and deletes it"
+  subset: "none"
   dataset_reason: "No dataset is read, because the measurement loads weights. The benchmark builds a synthetic FP8 checkpoint shaped like the model in a temporary directory, loads it twice, and deletes it."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
