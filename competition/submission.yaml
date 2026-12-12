@@ -93,7 +93,7 @@ partner:
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 final_review: true
-trajectories: ["https://huggingface.co/datasets/darioooooo0o/halo-agent-trajectories"]
+trajectories: ["https://huggingface.co/datasets/dario000000/halo-trajectories-day4"]
 builds_on: []
 writeup: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
 artifacts:
@@ -102,6 +102,6 @@ artifacts:
   - "competition/artifacts/ft_eval_v4/grpo_v4_nowc.json"
   - "competition/artifacts/ft_eval_v4/grpo_v4_wc.json"
 agents: [{name: "Antigravity", model: "gemini-3.1-pro"}]
-notes: "Minimal Halo core delta: init_adapter_path in-memory Stage-1 merge hook + checkpoint auto-resolution in halo/configs/grpo_offline.py and scripts/training/grpo/offline.py. 202/202 CPU tests + 50/50 eval_verifier --self-check pass."
+notes: "Minimal Halo core delta: init_adapter_path in-memory Stage-1 merge hook + checkpoint auto-resolution in halo/configs/grpo_offline.py and scripts/training/grpo/offline.py. 202/202 CPU tests + 50/50 eval_verifier --self-check pass. Not published: the v4/v5 corpus the reported numbers were trained on and the v4-wc Stage-2 adapter they were evaluated with, both of which lived only on the H200 box that ran them. `finetune.dataset` therefore names the published v3 precursor (658 SFT rows, 24 GRPO rows, the 50 Hard-50 eval tasks) and `finetune.checkpoint` stays empty rather than pointing at the pilot adapter, whose own card reports no correctness movement."
 limitations: "Current committed receipts are single-seed H200 v4 results; full 3-seed v5 H200 run and public checkpoint upload will complete before setting final_review: true."
 extra: {model: "thinkingmachines/Inkling-2-Mini"}
