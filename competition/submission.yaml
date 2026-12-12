@@ -175,7 +175,19 @@ final_review: true
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - >-
+    Liger-Kernel fused_linear_cross_entropy with its `softcap` argument (v0.4.1, 2024-11,
+    https://github.com/linkedin/Liger-Kernel/releases/tag/v0.4.1) and the softcap-in-CE hazard quantified in
+    verl#8904 (https://github.com/verl-project/verl/pull/8904) -- the chunked loss and its analytic backward are
+    Liger's; the kept-row contraction and dropping the fp32 VxH read-modify-write are ours
+  - >-
+    Unsloth smart gradient checkpointing (https://github.com/unslothai/unsloth/pull/19706) and PyTorch selective
+    activation checkpointing -- selective checkpointing is not ours; the per-layer greedy pricing off one measured
+    pass is
+  - >-
+    Liger-Kernel fused_moe sort/permute, and the route-sort rows Halo already ships -- the SM-count-tuned 256-slot
+    tile is ours
 writeup: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
