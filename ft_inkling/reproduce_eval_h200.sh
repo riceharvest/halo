@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.1.dev25249}"
+VLLM_IMAGE="${VLLM_IMAGE:-public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133}"
 BASE_MODEL="${BASE_MODEL:-thinkingmachines/Inkling-2-Mini}"
 SFT_DIR="${SFT_DIR:-outputs/ft-inkling-sft-v4}"
 GRPO_NOWC_DIR="${GRPO_NOWC_DIR:-outputs/ft-inkling-grpo-v5-nowc}"
@@ -31,12 +31,14 @@ exec docker run --rm --gpus all --ipc=host \
   -p "${PORT}:8000" \
   -v "${REPO_ROOT}/${EXPORT_ROOT}:/loras:ro" \
   -v "${HOME}/.cache/huggingface:/root/.cache/huggingface" \
+  --entrypoint vllm \
   "$VLLM_IMAGE" \
-  vllm serve "$BASE_MODEL" \
+  serve "$BASE_MODEL" \
   --host 0.0.0.0 --port 8000 \
   --enable-lora \
   --max-lora-rank 32 \
   --max-loras 3 \
+  --lora-target-modules qkvr wo_ud \
   --tool-call-parser inkling \
   --enable-auto-tool-choice \
   --lora-modules \

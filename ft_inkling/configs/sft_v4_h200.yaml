@@ -12,16 +12,15 @@ lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v
 dataset:
 - data/ft_inkling/train_sft_v4.jsonl
 conversation_field: messages
-tools_field: tools
 assistant_message_template: "<|message_model|>"
 test_size: 0.05
 dataset_num_proc: 8
 
 packing: true
-max_length: 32768
+max_length: 16384
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
-gradient_accumulation_steps: 2
+gradient_accumulation_steps: 4
 gradient_checkpointing_kwargs:
   use_reentrant: true
 

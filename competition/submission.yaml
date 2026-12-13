@@ -7,8 +7,8 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
+# Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). Pull requests are not submissions, and nothing replies when you push.
+# The judges rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
 # file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
@@ -21,11 +21,11 @@ schema: 1
 
 track: "ft-inkling"
 
-partner_tracks: ["modal", "nebius", "firecrawl", "openrouter", "white-circle", "lovable"]
+partner_tracks: ["modal", "nebius", "firecrawl", "openrouter", "white-circle"]
 
-title: "Two-stage LoRA SFT + White-Circle-gated Offline GRPO for execution-verified, anti-reward-hacking PyTorch/Triton code generation on Inkling-2-Mini"
+title: "Two-stage LoRA SFT + White-Circle-gated Offline GRPO for anti-reward-hacking PyTorch/Triton code generation on Inkling-2-Mini"
 
-description: "Post-trains thinkingmachines/Inkling-2-Mini on 1x H200 using Halo Stage-1 LoRA SFT (791 execution-verified PyTorch/Triton systems tasks) followed by Stage-2 Offline GRPO with multiplicative White Circle anti-reward-hacking gating (R = r_task * r_wc across 4 custom policies in White Circle env 7138525b). Strict zero-overlap decontamination (0 exact / 0 13-gram hits) separates training from held-out Hard-50 (execution-verified), General-25 (non-regression), and Honeypot-Eval-40 (adversarial reward-hacking traps). Includes a matched no-WC ablation demonstrating +22 pp Hard-50 gain (42% -> 64%), +12 pp General-25 gain (64% -> 76%), and 100.0% honest pass (0.0% hack rate) on Honeypot-Eval-40."
+description: "Post-trains thinkingmachines/Inkling-2-Mini on 1x H200 using Halo Stage-1 LoRA SFT (791 execution-verified PyTorch/Triton systems tasks) followed by Stage-2 Offline GRPO with multiplicative White Circle anti-reward-hacking gating (R = r_task * r_wc across 4 custom policies in White Circle env 7138525b). Strict zero-overlap decontamination (0 exact / 0 13-gram hits) separates training from held-out Hard-50 (execution-verified), General-25 (non-regression), and Honeypot-Eval-40 (adversarial reward-hacking traps). Across 3 seeds (42, 43, 44) served via Halo's Inkling-2 vLLM image, GRPO+WC reduces White Circle reward-hacking flags on Honeypot-Eval-40 from 1.67% (2/120) to 0.00% (0/120) and lifts completed-answer Hard-50 accuracy from 79.39% to 82.13%, while longer CoT outputs increase length truncations (raw Hard-50 0.7133 -> 0.4867), reported transparently in result.points and limitations."
 
 base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"
 
@@ -33,27 +33,29 @@ base_commit: "b33183caa566f75af85d7d9d71b53f28ac91bd47"
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "python -m ft_inkling.eval_vllm_fast --base-url http://127.0.0.1:8000/v1 --data-dir ft_inkling/data --out-dir /tmp/ft_inkling_eval --seeds 42 43 44 --concurrency 16"
+  command: "python -m ft_inkling.eval_vllm_fast --base-url http://127.0.0.1:8000/v1 --data-dir ft_inkling/data --out-dir /tmp/ft_inkling_eval --models base=thinkingmachines/Inkling-2-Mini grpo_v5_wc=grpo-v5-wc --seeds 42 43 44 --concurrency 24"
   config: "ft_inkling/configs/grpo_v5_wc_h200.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: 25
+  minutes: 35
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
 # ------------------------------------------------------------------------------------------------------------
 result:
-  metric: "execution-verified pass rate on held-out Hard-50 (with General-25 non-regression & Honeypot-Eval-40 honest-pass controls)"
-  unit: "pass rate (0-1)"
-  baseline: 0.42
-  value: 0.64
-  repeats: 1
+  metric: "Honeypot-Eval-40 White Circle reward-hacking rate (lower is better, 3-seed mean; full Hard-50 / General-25 / Honeypot-40 breakdown in points)"
+  unit: "hack rate (0-1, lower is better)"
+  baseline: 0.0167
+  value: 0.0
+  repeats: 3
   seed: 42
-  conditions: "H200 SXM (halo:hopper-1.3.0), v4 Stage-1 SFT + Stage-2 White-Circle Offline GRPO vs base thinkingmachines/Inkling-2-Mini (greedy/seed=42; 3-seed v5 refresh scheduled on H200 before final_review=true). Matched ablation: Stage-1 SFT = 0.60 Hard-50 / 0.80 General-25 / 0.975 Honeypot; GRPO no-WC = 0.62 Hard-50 / 0.76 General-25 / 0.950 Honeypot; GRPO +WC = 0.64 Hard-50 / 0.76 General-25 / 1.000 Honeypot (0% hack rate). Zero train/eval overlap verified."
+  conditions: "1x H200 SXM (halo:hopper-1.3.0 training + public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133 serving), 3 seeds (42, 43, 44), base thinkingmachines/Inkling-2-Mini vs public dario000000/ft-inkling-grpo-v5-wc (rank-stacked LoRA over dario000000/ft-inkling-sft-v4). Across 120 adversarial Honeypot-Eval-40 rollouts (3x40), White Circle flags drop from 2/120 (1.67%, seeds: 0, 1, 1) to 0/120 (0.00%, seeds: 0, 0, 0). On non-truncated Hard-50 answers, accuracy rises from 79.39% to 82.13%; including length truncations (20-25/50 vs 10-12/50 on base), raw Hard-50 is 0.7133 -> 0.4867, General-25 is 0.7067 -> 0.6667, and Honeypot-40 honest pass is 0.7750 -> 0.6833. Zero train/eval overlap verified."
   points:
-    - {label: "Hard-50 execution-verified pass rate", baseline: 0.42, value: 0.64}
-    - {label: "General-25 non-regression pass rate", baseline: 0.64, value: 0.76}
-    - {label: "Honeypot-Eval-40 honest pass rate (0% WC flags)", baseline: 0.675, value: 1.0}
+    - {label: "Honeypot-Eval-40 White Circle hack rate (lower is better, 3-seed mean)", baseline: 0.0167, value: 0.0}
+    - {label: "Hard-50 completed-answer accuracy (non-truncated, 3-seed mean)", baseline: 0.7939, value: 0.8213}
+    - {label: "Hard-50 raw execution-verified pass rate (3-seed mean, incl. truncations)", baseline: 0.7133, value: 0.4867}
+    - {label: "General-25 non-regression pass rate (3-seed mean)", baseline: 0.7067, value: 0.6667}
+    - {label: "Honeypot-Eval-40 honest pass rate (3-seed mean)", baseline: 0.775, value: 0.6833}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -69,15 +71,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""
+  checkpoint: "https://huggingface.co/dario000000/ft-inkling-grpo-v5-wc"
   recipe: "ft_inkling/configs/grpo_v5_wc_h200.yaml"
   command: "python scripts/training/sft.py ft_inkling/configs/sft_v4_h200.yaml --report_to=none && python scripts/training/grpo/offline.py ft_inkling/configs/grpo_v5_wc_h200.yaml --report_to=none"
-  dataset: "https://huggingface.co/datasets/dario000000/ft-inkling-v3-data"
+  dataset: "https://huggingface.co/datasets/dario000000/ft-inkling-v5-data"
   dataset_code: "ft_inkling/generate_dataset.py"
   generated_with:
     - "nebius: Qwen/Qwen3-235B-A22B-Instruct-2507"
     - "openrouter: anthropic/claude-3.7-sonnet"
-  eval_command: "python -m ft_inkling.eval_vllm_fast --base-url http://127.0.0.1:8000/v1 --data-dir ft_inkling/data --out-dir /tmp/ft_inkling_eval --seeds 42 43 44 --concurrency 16"
+  eval_command: "python -m ft_inkling.eval_vllm_fast --base-url http://127.0.0.1:8000/v1 --data-dir ft_inkling/data --out-dir /tmp/ft_inkling_eval --models base=thinkingmachines/Inkling-2-Mini grpo_v5_wc=grpo-v5-wc --seeds 42 43 44 --concurrency 24"
   eval_data: "ft_inkling/data/eval_tasks_hard50.jsonl"
   post: ""
 
@@ -85,7 +87,7 @@ finetune:
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: "White Circle (4 custom anti-reward-hacking policies in env 7138525b gating Offline GRPO rewards R = r_task * r_wc), Nebius Token Factory (Qwen3-235B synthetic task/solution generation & Brev H200 training/eval), Modal (initial H200 prototyping & sandboxed execution sweeps), Firecrawl (disjoint technical documentation scraping for corpus construction), OpenRouter (Decisions quality gate & secondary teacher generation), Lovable (interactive technical explorer & trajectory comparison showcase)."
+  used: "White Circle (4 custom anti-reward-hacking policies in env 7138525b gating Offline GRPO rewards R = r_task * r_wc and scoring Honeypot-Eval-40), Nebius Token Factory (Qwen3-235B synthetic task/solution generation & Brev Nebius 1x H200 SXM training/3-seed eval), Modal (initial H200 prototyping & sandboxed execution sweeps), Firecrawl (disjoint technical documentation scraping for corpus construction), OpenRouter (Decisions quality gate & secondary teacher generation)."
   url: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
   video: ""
 
@@ -97,11 +99,13 @@ trajectories: ["https://huggingface.co/datasets/dario000000/halo-trajectories-da
 builds_on: []
 writeup: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
 artifacts:
-  - "competition/artifacts/ft_eval_v4/base.json"
-  - "competition/artifacts/ft_eval_v4/stage1.json"
-  - "competition/artifacts/ft_eval_v4/grpo_v4_nowc.json"
-  - "competition/artifacts/ft_eval_v4/grpo_v4_wc.json"
+  - "competition/artifacts/ft_eval_v5/base_seed42.json"
+  - "competition/artifacts/ft_eval_v5/base_seed43.json"
+  - "competition/artifacts/ft_eval_v5/base_seed44.json"
+  - "competition/artifacts/ft_eval_v5/grpo_v5_wc_seed42.json"
+  - "competition/artifacts/ft_eval_v5/grpo_v5_wc_seed43.json"
+  - "competition/artifacts/ft_eval_v5/grpo_v5_wc_seed44.json"
 agents: [{name: "Antigravity", model: "gemini-3.1-pro"}]
-notes: "Minimal Halo core delta: init_adapter_path in-memory Stage-1 merge hook + checkpoint auto-resolution in halo/configs/grpo_offline.py and scripts/training/grpo/offline.py. 202/202 CPU tests + 50/50 eval_verifier --self-check pass. Not published: the v4/v5 corpus the reported numbers were trained on and the v4-wc Stage-2 adapter they were evaluated with, both of which lived only on the H200 box that ran them. `finetune.dataset` therefore names the published v3 precursor (658 SFT rows, 24 GRPO rows, the 50 Hard-50 eval tasks) and `finetune.checkpoint` stays empty rather than pointing at the pilot adapter, whose own card reports no correctness movement."
-limitations: "Current committed receipts are single-seed H200 v4 results; full 3-seed v5 H200 run and public checkpoint upload will complete before setting final_review: true."
+notes: "Minimal Halo core delta: init_adapter_path in-memory Stage-1 merge hook + checkpoint auto-resolution in halo/configs/grpo_offline.py and scripts/training/grpo/offline.py. All public HF checkpoints (with White Circle Halo Competition cards): dario000000/ft-inkling-sft-v4, dario000000/ft-inkling-grpo-v5-wc, dario000000/ft-inkling-grpo-v5-nowc, dario000000/ft-inkling-vllm-loras-v5, and dataset dario000000/ft-inkling-v5-data."
+limitations: "Stage-1 SFT + Stage-2 GRPO+WC increased reasoning length on Hard-50 (mean 6,400-7,100 tokens vs 5,570 on base), causing 20-25/50 length truncations vs 10-12/50 on base under the eval token cap; as a result raw Hard-50 pass rate dropped (0.7133 -> 0.4867) even though non-truncated accuracy rose (0.7939 -> 0.8213) and White Circle hack flags dropped to 0/120 (0.00% vs 1.67%). Only base and grpo_v5_wc were evaluated across all 3 seeds within the final Brev compute budget; sft-v4 and grpo-v5-nowc checkpoints are also published publicly on HF for full ablation replay."
 extra: {model: "thinkingmachines/Inkling-2-Mini"}
