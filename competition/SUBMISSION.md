@@ -109,4 +109,4 @@ reused work from another submission.
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @riceharvest, 2026-12-13

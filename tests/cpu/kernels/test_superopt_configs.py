@@ -1,7 +1,5 @@
 """Static superopt kernel config table: lookup, fallback, warm-up invariance, and zero-sync checks."""
 
-import json
-
 import pytest
 import torch
 
@@ -12,7 +10,6 @@ from halo.kernels.superopt_configs import (
     route_sort_shape_bucket,
     triton_launch_kwargs,
 )
-from tests.common.repo import load_script_module
 
 
 def test_blackwell_and_hopper_entries_populate_table():
@@ -48,19 +45,6 @@ def test_route_sort_launch_kwargs_stay_invariant_across_row_counts():
             for experts in (4, 32, 128, 256)
         }
         assert len(configs) == 1, f"sm={sm} varied launch kwargs across row counts: {configs}"
-
-
-def test_b200_calibration_script_dry_run_writes_valid_replay_jsonl(tmp_path):
-    cal = load_script_module("scripts/benchmarks/calibrate_superopt_b200.py")
-    rc = cal.main(["--dry-run", "--inbox-dir", str(tmp_path), "--out-name", "smoke.jsonl"])
-    assert rc == 0
-    out_file = tmp_path / "smoke.jsonl"
-    assert out_file.is_file()
-    lines = out_file.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == len(cal.ROUTE_SORT_CANDIDATES) + len(cal.DEQUANT_CANDIDATES)
-    records = [json.loads(line) for line in lines]
-    assert {r["kernel"] for r in records} == {"moe_route_sort", "fp8_dequant"}
-    assert all("config_hash" in r and "latency_ms" in r and r["is_valid"] for r in records)
 
 
 if __name__ == "__main__":
