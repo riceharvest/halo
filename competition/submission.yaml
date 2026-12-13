@@ -111,7 +111,7 @@ optimization:
   dataset: "none: the benchmark reads no dataset, it builds a synthetic Mistral-Small-4-shaped FP8 checkpoint in a temporary directory, loads it twice and deletes it"
   subset: "none"
   dataset_reason: "No dataset is read, because the measurement loads weights. The benchmark builds a synthetic FP8 checkpoint shaped like the model in a temporary directory, loads it twice, and deletes it."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/imdariotoo/status/2131969139883581758"
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
