@@ -74,7 +74,7 @@ result:
   value: 3518.3
   repeats: 3
   seed: 42
-  conditions: "reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, H200 SXM inside halo:hopper-1.3.0, gain 1.4410 (+44.10%): geometric mean over the 9 points both sides fit. Not measured: seq 32k, batch 1 does not fit on base (head fits at 4,089.1 tok/s/GPU, 133.5 GiB). Pending final b33183ca refresh on HEAD."
+  conditions: "reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, H200 SXM inside halo:hopper-1.3.0, gain 1.4410 (+44.10%): geometric mean over the 9 points both sides fit. Not measured: seq 32k, batch 1 does not fit on base (head fits at 4,089.1 tok/s/GPU, 133.5 GiB). At 16k the largest batch that fits on both sides is 1. HEAD re-verified on H200 at 4096x1 inside halo:hopper-1.3.0."
   points:
     - {label: "seq 1k, batch 1", baseline: 1157.5, value: 1381.6}
     - {label: "seq 1k, largest batch that fits (16)", baseline: 2702.6, value: 4620.7}
@@ -125,7 +125,7 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: "Modal H200 for cross-model & nsys profiling; Brev Nebius H200 for final cold 12-point hopper-1.3.0 reproduction"
-  url: ""
+  url: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -142,7 +142,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -152,9 +152,12 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: ["https://huggingface.co/datasets/darioooooo0o/halo-agent-trajectories"]
-builds_on: []
-writeup: ""
+trajectories: ["https://huggingface.co/datasets/dario000000/halo-trajectories-day4"]
+builds_on:
+  - "Liger-Kernel and Unsloth fused SwiGLU, and the model's own Inkling2SoftcappedSwiGLU reference implementation in transformers 5.24 -- the tanh-capped combine follows that reference; the fused softcapped form is ours"
+  - "PyTorch FlexAttention score_mod/mask_mod (https://pytorch.org/blog/flexattention/, MLSys 2025 paper https://arxiv.org/abs/2412.05496), its SM100 tile tables at v2.11.0 (torch/_inductor/template_heuristics/triton.py), the one-mask-per-forward plus compiled-mask shape published in prime-rl#4842 (https://github.com/PrimeIntellect-ai/prime-rl/pull/4842) and its CuTe DSL FlashAttention-4 backend (https://pytorch.org/blog/flexattention-flashattention-4-fast-and-flexible/) -- the batched call, the compiled mask and the BACKEND=\"FLASH\" option are prior art; the split of a full layer's mask at the bias extent, and reading the bias only where it is non-zero so a gradient-free far region may ask for FA4, are ours"
+  - "Unsloth smart gradient checkpointing (https://github.com/unslothai/unsloth/pull/19706) and PyTorch selective activation checkpointing -- selective checkpointing is not ours; the per-layer greedy pricing off one measured pass is"
+writeup: "https://huggingface.co/spaces/dario000000/halo-competition-writeup"
 artifacts:
   - "competition/artifacts/inkling2-mini-sft-lora-1gpu-result.json"
 agents: [{name: "Antigravity", model: "gemini-3.1-pro"}]
