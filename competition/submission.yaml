@@ -81,7 +81,7 @@ finetune:
     - "openrouter: anthropic/claude-3.7-sonnet"
   eval_command: "python -m ft_inkling.eval_vllm_fast --base-url http://127.0.0.1:8000/v1 --data-dir ft_inkling/data --out-dir /tmp/ft_inkling_eval --models base=thinkingmachines/Inkling-2-Mini grpo_v5_wc=grpo-v5-wc --seeds 42 43 44 --concurrency 24"
   eval_data: "ft_inkling/data/eval_tasks_hard50.jsonl"
-  post: ""
+  post: "https://x.com/imdariotoo/status/2131969139883581758"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
