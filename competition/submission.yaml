@@ -99,7 +99,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "Trains on the HuggingFaceH4/ultrachat_200k data of the inkling2-mini-sft-lora-1gpu reference row, which FineWeb's raw text cannot replace."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/imdariotoo/status/2131969139883581758"
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
