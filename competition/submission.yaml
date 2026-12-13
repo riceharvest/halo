@@ -121,7 +121,7 @@ optimization:
   dataset: "synthetic fixed-length random token ids (torch.randint, seed 1234)"
   subset: "none"
   dataset_reason: "the memory this change removes is the [B*S, vocab] logits plane and the step's activations, which depend on the shape of the row and not on its text, so the harness uses random ids to keep every point bit-identical across the two arms; no FineWeb text is read"
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/imdariotoo/status/2131969139883581758"
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
