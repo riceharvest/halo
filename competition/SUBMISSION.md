@@ -110,5 +110,4 @@ implementation to build on. The FP8 scale layouts follow Mistral's released chec
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: not recorded yet. The participant confirms the lines of the setup list in
-  `AGENTS.md` first, and the handle and the date go here in the same commit as `submission.yaml`.
+- Rules read and accepted by: @riceharvest, 2026-12-13
